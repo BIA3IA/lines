@@ -53,7 +53,7 @@ An agent ends its turn when its work is posted. From then on Lines watches the p
 | Things need you   | an agent's question first, then what to merge, review, ask for, fix or decide, and issues an agent gave back |
 | With your agents  | what an agent works on, starts soon or will take care of. A pull request comes back when its turn ends       |
 | Assigned to you   | your open issues without a pull request or an agent, and why                                                 |
-| Nobody was asked  | pull requests by others without a reviewer, until you have read their newest commit                          |
+| Open for review   | pull requests by others that ask nobody by name, or only a team, until you have read their newest commit     |
 | Ready to hand off | issues of a plan that nobody has and nothing blocks                                                          |
 | After a merge     | to-dos that can't be done before something is merged. They come up by themselves                             |
 | You're waiting on | other people                                                                                                 |

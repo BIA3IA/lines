@@ -5,7 +5,7 @@
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { Dispatcher, type Lines } from "../src/dispatcher/dispatch";
 import type { Threads } from "../src/dispatcher/t3";
-import { createApp } from "../src/server/app";
+import { createApp, type Job } from "../src/server/app";
 import { followTick } from "../src/server/follow";
 import type { Store } from "../src/server/store";
 import { rabbitTick } from "../src/server/sync";
@@ -2522,6 +2522,137 @@ describe("pull requests that go in one after the other", () => {
     await x.tick();
     expect(x.thread(b.id).heard.at(-1)).toContain(`${a} was merged`);
   });
+  /** The first is merged, and the agent of the second has a wake-up that Naydra hasn't sent. */
+  const woken = async () => {
+    const x = new Sim();
+    const a = x.addPull(ready);
+    x.read();
+    const b = await watched(x, "web#2");
+    await say(x, [a, b.k]);
+    x.online = false;
+    merge(x, a);
+    await x.tick();
+    const job = (await x.lines.poll()).jobs.find((j) => j.type === "wake") as Job;
+    expect(job.text).toContain(`${a} was merged`);
+    return { x, a, b, job, order: `orders/${x.s.orders()[0]?.id}` };
+  };
+  test("ignoring an order also stops a wake-up that Naydra has fetched already", async () => {
+    const { x, a, b, job, order } = await woken();
+    await x.press(order, { ignored: true });
+    await x.d.batch([job]);
+    expect(x.thread(b.id).heard.join()).not.toContain(`${a} was merged`);
+    expect(x.s.outbox()).toEqual([]);
+    expect(x.s.getRun(b.id).state).toBe("watching");
+    x.online = true;
+    await x.tick();
+    expect(x.where(b.k)).toEqual(["todo"]);
+  });
+  test("ignoring an order also stops an agent that would start because of it", async () => {
+    for (const fetched of [false, true]) {
+      const x = new Sim();
+      const [a, b] = [x.addPull(ready), x.addPull(ready)];
+      x.read();
+      const { id, brief } = await x.hand("look-after", b);
+      await say(x, [a, b]);
+      x.online = false;
+      merge(x, a);
+      await x.tick();
+      expect(x.s.getRun(id)).toMatchObject({ state: "queued", brief: expect.stringContaining(`${a} was merged`) });
+      const { jobs } = fetched ? await x.lines.poll() : { jobs: [] };
+      await x.press(`orders/${x.s.orders()[0]?.id}`, { ignored: true });
+      if (fetched) await x.d.batch(jobs);
+      x.online = true;
+      await x.tick();
+      expect(x.threads.size).toBe(0);
+      expect(x.s.getRun(id)).toMatchObject({ state: "watching", brief, follow: { rounds: 0 } });
+      // What comes later still starts it, with the user's words and without the order.
+      x.pr(b).conflicts = true;
+      await x.tick();
+      expect(x.thread(id).heard[0]).toContain("conflicts with its base branch");
+      expect(x.thread(id).heard[0]).not.toContain("was merged");
+    }
+  });
+  test("a report counts as the check once Naydra has begun to send the message, even if it says so later", async () => {
+    const { x, b, job } = await woken();
+    expect(await x.lines.attempt(job.id, false, undefined)).toBe(true);
+    x.report(b.id);
+    expect(x.s.orders()[0]?.checked).toBeString();
+    await x.lines.sent(job.id, false);
+    expect(x.where(b.k)).toEqual(["todo"]);
+    expect(x.why(b.k)).toMatchObject({ verb: "Merge", why: "approved, checks pass" });
+  });
+  test("before that the round is still to come, so nobody is told to merge", async () => {
+    const { x, a, b } = await woken();
+    x.report(b.id);
+    expect(x.s.getRun(b.id).state).toBe("working");
+    expect(x.where(b.k)).toEqual(["agents"]);
+    x.online = true;
+    await x.tick();
+    expect(x.thread(b.id).heard.at(-1)).toContain(`${a} was merged`);
+    expect(x.where(b.k)).toEqual(["agents"]);
+    x.report(b.id);
+    expect(x.where(b.k)).toEqual(["todo"]);
+  });
+  test("a report doesn't count if the message turns out not to have arrived", async () => {
+    for (const how of ["busy", "again", "never"]) {
+      const { x, b, job } = await woken();
+      await x.lines.attempt(job.id, false, undefined);
+      x.report(b.id);
+      const { tried } = x.s.outbox()[0] as { tried?: string };
+      if (how === "busy") await x.lines.sent(job.id, true);
+      else if (how === "again") expect(await x.lines.attempt(job.id, false, tried)).toBe(true);
+      else await x.lines.unclear(job.id, "never");
+      expect(x.s.orders()[0]?.checked).toBeUndefined();
+      if (how === "never") expect(x.why(b.k).why).toContain("check that this still fits");
+      else expect(x.where(b.k)).toEqual(["agents"]);
+    }
+  });
+  test("an order and a to-do hold however long nobody touches the first pull request", async () => {
+    const x = new Sim();
+    const [a, b, c, d] = [x.addPull(ready), x.addPull(ready), x.addPull(ready), x.addPull(ready)];
+    x.read();
+    await say(x, [a, b], { rule: "must" });
+    const todo = { title: "Check staging", who: "You", why: "?" };
+    const one = await x.mcpData<{ id: string }>("lines_todo", { ...todo, after: [c] });
+    const two = await x.mcpData<{ id: string }>("lines_todo", { ...todo, title: "Tell them", detail: `After ${d} is merged: go.` });
+    x.time(201 * 24 * 60);
+    x.push(b);
+    x.read();
+    expect(x.why(b).verb).toBe("Don’t merge yet");
+    expect([one, two].map((t) => x.where(`task:${t.id}`))).toEqual([["later"], ["later"]]);
+    // Without either, it's as old as the others that nobody touches.
+    await say(x, [a, b], { rule: "none" });
+    x.push(b);
+    x.read();
+    expect(x.s.model().pull(a)).toBeUndefined();
+    expect(x.why(b).verb).toBe("Merge");
+  });
+  test("an old pull request comes back into view when an agent names it", async () => {
+    const x = new Sim();
+    const [a, b] = [x.addPull({ ...ready, updated: "2020-01-01T00:00:00Z" }), x.addPull(ready)];
+    x.read();
+    expect(x.s.model().pull(a)).toBeUndefined();
+    x.s.putOrders([[a, b]], "of this", true, null);
+    expect(x.why(b).verb).toBe("Don’t merge yet");
+  });
+  test("a to-do that was done can't come back into an order that is the other way round now", async () => {
+    const x = new Sim();
+    const [a, b] = [x.addPull(ready), x.addPull(ready)];
+    x.read();
+    const { id } = await x.mcpData<{ id: string }>("lines_todo", { title: "Do it", who: "You", why: "?", after: [a], gates: [b] });
+    await x.mcp("lines_update_todo", { id, state: "done" });
+    await say(x, [b, a]);
+    expect(await x.mcp("lines_update_todo", { id, state: "todo" }, true)).toContain("goes before");
+    expect(x.why(b).verb).toBe("Merge");
+    // The user can. Then they are asked which it is.
+    await x.press(`tasks/${id}`, { state: "todo" });
+    expect(x.why(b).verb).toBe("Decide the order");
+  });
+  test("a to-do doesn't call a merge possible while the agent still checks it", async () => {
+    const { x, b } = await woken();
+    const { id } = await x.mcpData<{ id: string }>("lines_todo", { title: "Check staging", who: "You", why: "?", after: [b.k] });
+    expect(x.why(`task:${id}`).why).not.toContain("can happen now");
+  });
   test("the board, the panel and the agents say the same while the next one is checked", async () => {
     const x = new Sim();
     const a = x.addPull(ready);
@@ -2600,6 +2731,8 @@ describe("pull requests that go in one after the other", () => {
     expect(await x.mcp("lines_report", { run: a.id, summary })).toContain(`It mentions ${b}`);
     await say(x, [a.k, b], { run: a.id });
     expect(await x.mcp("lines_report", { run: a.id, summary })).not.toContain("It mentions");
+    const link = `https://github.com/PoliNetworkOrg/${b.replace("#", "/pull/")}`;
+    expect(await x.mcp("lines_report", { title: "New", pr: "web#99", summary: `Merge this after ${link}.` })).toContain(`It mentions ${b}`);
     // Its own pull request can be too new for Lines.
     expect(await x.mcp("lines_report", { title: "New", pr: "web#99", summary: `Opened it. Merge it after ${b}.` })).toContain(
       `It mentions ${b}`,
@@ -2635,7 +2768,8 @@ describe("what others are on", () => {
     x.read();
     expect(x.where(k)).toEqual(["elsewhere"]);
     x.push(k);
-    x.pr(k).committed = new Date(Date.now() + 1000).toISOString();
+    // Also when the commit is older than the review: it can have been made before that and pushed later.
+    x.pr(k).committed = new Date(Date.now() - 3_600_000).toISOString();
     x.read();
     expect(x.where(k)).toEqual(["unasked"]);
     expect(x.why(k).why).toContain("new commits since your review");

@@ -130,6 +130,8 @@ export interface Pull extends Base {
   outside: boolean;
   talk: Talk[];
   requested: string[];
+  /** A whole team was asked for a review. Lines doesn't know who that is. */
+  askedTeam?: boolean;
   reviews: Review[];
   /** Open review threads started by people. CodeRabbit's are in `rabbit`. */
   threads: number;
@@ -225,6 +227,8 @@ export interface Run {
   brief: string;
   state: RunState;
   notBefore: string | null;
+  /** For one that starts with a wake: how it was before, in case that is taken back before Naydra starts it. */
+  was?: { brief: string; follow: Follow | null };
   /** T3 Code thread. */
   thread: string | null;
   /** Opens the thread in T3 Code. */

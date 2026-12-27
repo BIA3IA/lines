@@ -98,8 +98,8 @@ function unsaid(m: Model, pr: Key, summary: string): Key[] {
   const found = new Set<Key>();
   for (const line of summary.split(/\n|(?<=[.!?])\s/)) {
     if (!/\b(before|after|first|second|order|conflicts?|once)\b/i.test(line)) continue;
-    for (const [, repo, n] of line.matchAll(/([\w.-]+)?#(\d+)\b/g)) {
-      const k = `${repo ?? own}#${n}`;
+    for (const [, link, repo, n] of line.matchAll(/(?:github\.com\/PoliNetworkOrg\/([\w.-]+)\/pull\/|([\w.-]+)?#)(\d+)\b/gi)) {
+      const k = `${link ?? repo ?? own}#${n}`;
       if (k !== pr && m.pull(k) && m.isOpen(k) && !m.between(pr, k) && !m.leads(pr, k) && !m.leads(k, pr)) found.add(k);
     }
   }
@@ -279,8 +279,11 @@ function build(store: Store, { poke, look }: Hooks): McpServer {
     safe(async ({ id, ...p }: { id: string } & Partial<Pick<Task, "title" | "why" | "detail" | "gates" | "after" | "state">>) => {
       await met(...(p.gates ?? []), ...(p.after ?? []));
       const set = Object.fromEntries(Object.entries(p).filter(([, v]) => v !== undefined));
-      // Marking it as done is always possible, whatever its order looks like.
-      if (["title", "why", "detail", "gates", "after"].some((k) => k in set)) oneOrder({ ...store.getTask(id), ...set }, id);
+      const old = store.getTask(id);
+      // Marking it as done is always possible, whatever its order looks like. One that comes back counts again, and what
+      // was said in the meantime can be the other way round.
+      const back = old.state === "done" && !!p.state && p.state !== "done";
+      if (back || ["title", "why", "detail", "gates", "after"].some((k) => k in set)) oneOrder({ ...old, ...set }, id);
       store.updateTask(id, set);
       return "Updated";
     }),

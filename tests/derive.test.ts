@@ -78,6 +78,14 @@ describe("what a to-do comes after, when only its text says so", () => {
     expect(after({ detail: "After merging backend#1, turn it on" })).toEqual(["backend#1"]);
     expect(after({ detail: "After `web#2` is deployed: go" })).toEqual(["web#2"]);
     expect(after({ detail: "After **[web#2](https://github.com/PoliNetworkOrg/web/pull/2)** is merged, go" })).toEqual(["web#2"]);
+    for (const detail of [
+      "**After web#2 is merged:** go",
+      "After [#2](https://github.com/PoliNetworkOrg/web/pull/2) is merged, go",
+      "After [this](https://github.com/PoliNetworkOrg/web/pull/2/files#top) is merged, go",
+      "After <https://github.com/PoliNetworkOrg/web/pull/2> is merged, go",
+      "#2 first.\nAfter web#2 is merged, go",
+    ])
+      expect([detail, after({ detail })]).toEqual([detail, ["web#2"]]);
     expect(after({ detail: "Once [the text](https://github.com/PoliNetworkOrg/web/pull/2) is live, go" })).toEqual(["web#2"]);
     expect(after({ detail: "Once you’re back, wait until PR web#2 is finally in production." })).toEqual(["web#2"]);
   });
@@ -95,4 +103,15 @@ describe("what a to-do comes after, when only its text says so", () => {
     // What the agent said counts more.
     expect(after({ detail: "After web#2 is merged" }, ["web#2"])).toEqual([]);
   });
+});
+
+test("a request to a whole team isn't nobody, and names nobody either", () => {
+  const p = pull("web#1", { author: "anna" });
+  p.reviewRequests.nodes = [{ requestedReviewer: {} }];
+  const m = store(p).model();
+  expect(m.board().unasked).toMatchObject([{ key: "web#1", why: expect.stringContaining("only a team was asked") }]);
+  const own = pull("web#2", { author: "me" });
+  own.reviewRequests.nodes = [{ requestedReviewer: null }];
+  expect(store(own).model().board().todo).toMatchObject([{ verb: "Ask for review", why: "only a team was asked" }]);
+  expect(m.pull("web#1")?.requested).toEqual([]);
 });

@@ -155,11 +155,6 @@ export function followTick(store: Store, at = Date.now()) {
       // An agent can also finish while its wake waits, for example because the user wrote in its thread.
       store.sent(x.id);
       if (isActive(r)) store.updateRun(r.id, { state: "reported", follow: null });
-    } else if (!x.tried && x.was && (r.state === "working" || r.state === "watching")) {
-      // The user can ignore an order while Naydra is off, or an agent takes it back. Then nothing went in "first".
-      const p = r.pr ? m.pull(r.pr) : undefined;
-      const landed = p ? m.turn(p).landed.map((q) => q.key) : [];
-      if (p && r.follow?.landed?.some((k) => !x.was?.landed?.includes(k) && !landed.includes(k))) store.unwake(x);
     }
   }
   for (const r of store.activeRuns()) {
@@ -172,6 +167,8 @@ export function followTick(store: Store, at = Date.now()) {
     if (how !== "open")
       store.updateRun(r.id, { state: "reported", follow: null, summary: `It was ${how} before Naydra could start, so no agent went out.` });
   }
+
+  store.withdrawWakes();
 
   for (const r of store.runs()) {
     if (r.kind !== "ask-review" || !(r.state === "working" || (r.state === "failed" && r.unsure))) continue;

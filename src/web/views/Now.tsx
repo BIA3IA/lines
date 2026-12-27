@@ -137,7 +137,7 @@ export function Now() {
           </Section>
         )}
         {!filter && d.unasked.length > 0 && (
-          <Section key="unasked" title="Nobody was asked to review" side={<span className="soft">open to anyone</span>}>
+          <Section key="unasked" title="Open for review" side={<span className="soft">nobody was asked by name</span>}>
             <div className="rows">
               <Flow>
                 {d.unasked.map((x) => (

@@ -286,6 +286,7 @@ export function createApp(o: AppOptions) {
     if (signal.aborted) return { jobs: [], watch: [] };
     store.heard(version);
     const clientVersion = Number(version);
+    store.withdrawWakes();
     let list = jobs(clientVersion);
     if (!list.length) {
       await new Promise<void>((done) => {
@@ -300,6 +301,7 @@ export function createApp(o: AppOptions) {
         signal.addEventListener("abort", end, { once: true });
       });
       if (signal.aborted) return { jobs: [], watch: [] };
+      store.withdrawWakes();
       list = jobs(clientVersion);
     }
     const messages = store.outbox().filter((x) => x.type === "say" || x.type === "wake");

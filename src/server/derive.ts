@@ -36,12 +36,14 @@ const AFTER = [
  * what stands before the first step count. A condition inside one step doesn't hold up the others.
  */
 export function afterIn(t: Pick<Task, "title" | "why" | "detail" | "gates">, known: (k: Key) => boolean): Key[] {
-  const intro = t.detail.split(/^\s*(?:\d+[.)]|[-*+]|#|```)/m)[0] ?? "";
-  // `web#2`, **web#2** and [web#2](…) are the same as web#2. A link with other words is where it leads.
+  const intro = t.detail.split(/^\s*(?:(?:\d+[.)]|[-*+]|#+)\s|```)/m)[0] ?? "";
+  // `web#2`, **web#2** and [web#2](…) are the same as web#2. A link with other words, or only #2, is where it leads.
   const text = [t.title, t.why, intro]
     .join("\n")
-    .replace(/\[([^\]\n]*)\]\(([^)\s]*)\)/g, (_, label: string, url: string) => (/#\d/.test(label) ? label : url))
-    .replace(/[`*]/g, "");
+    .replace(/\[([^\]\n]*)\]\(([^)\s]*)\)/g, (_, label: string, url: string) =>
+      /[\w.-]#\d/.test(label) ? label : url.replace(/(\/(?:pull|issues)\/\d+)[/#?].*/, "$1"),
+    )
+    .replace(/[`*<>]/g, "");
   const out = new Set<Key>();
   for (const said of AFTER.flatMap((r) => [...text.matchAll(r)].map((m) => m[1] ?? "")))
     for (const m of said.matchAll(/([\w.-]+)(?:\/(?:pull|issues)\/|#)(\d+)/gi)) {
@@ -263,6 +265,8 @@ export function derive(
   team: string[] = [],
   now = Date.now(),
   saved: PlanSetup[] = [],
+  /** What an order or a to-do is about. It stays while it's open, however old it is. */
+  tied: ReadonlySet<Key> = new Set(),
 ): { plans: Plan[]; items: Item[]; openRoots: OpenRoadmapRoot[] } {
   const known = new Set(team);
   const all = new Map(raws.map((r) => [rawKey(r), r]));
@@ -377,7 +381,7 @@ export function derive(
 
   const recent = (t: string | null, days: number) => !!t && now - +new Date(t) < days * 864e5;
   /** Open issues that hold something else up stay, however old they are. */
-  const holding = new Set(issues.filter((i) => i.state === "OPEN").flatMap((i) => some(i.blockedBy).map(rawKey)));
+  const holding = new Set([...tied, ...issues.filter((i) => i.state === "OPEN").flatMap((i) => some(i.blockedBy).map(rawKey))]);
   const items: Item[] = [];
   const base = (r: Raw) => ({
     key: rawKey(r),
@@ -409,7 +413,7 @@ export function derive(
       continue;
     }
     const open = r.state === "OPEN";
-    if (!(open ? recent(r.updatedAt, 200) : recent(r.mergedAt ?? r.closedAt, 30))) continue;
+    if (!(open ? tied.has(k) || recent(r.updatedAt, 200) : recent(r.mergedAt ?? r.closedAt, 30))) continue;
     const refs = mentions(r, all);
     const closes = some(r.closingIssuesReferences)
       .map(rawKey)
@@ -437,6 +441,8 @@ export function derive(
       outside: !!r.isCrossRepository && !known.has(login(r)),
       talk: open ? talk(r, known) : [],
       requested: open ? some(r.reviewRequests).flatMap((q) => q.requestedReviewer?.login ?? []) : [],
+      // Lines doesn't read who is in it, and GitHub may not even say which one it is.
+      askedTeam: open && some(r.reviewRequests).some((q) => !q.requestedReviewer?.login),
       reviews: open ? reviews(r) : [],
       threads: open ? some(r.reviewThreads).filter((t) => !t.isResolved && t.comments.nodes[0]?.author?.login !== RABBIT).length : 0,
       rabbit: open && login(r) !== "dependabot" ? rabbit(r) : null,

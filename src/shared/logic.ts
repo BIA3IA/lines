@@ -394,7 +394,11 @@ export class Model {
     return A(
       "ask",
       "Ask for review",
-      p.reviews.some((r) => r.state === "DISMISSED") ? "the last review was dismissed" : "no reviewer is set",
+      p.askedTeam
+        ? "only a team was asked"
+        : p.reviews.some((r) => r.state === "DISMISSED")
+          ? "the last review was dismissed"
+          : "no reviewer is set",
     );
   }
 
@@ -815,7 +819,7 @@ export class Model {
     const be = (l: Key[], one: string, more: string) => `${listed(l.map(refText))} ${l.length === 1 ? one : more}`;
     if (first.length) {
       const p = first.length === 1 ? this.pull(first[0] as Key) : undefined;
-      const ready = p && this.need(p)?.act === "merge";
+      const ready = p && this.status(p)?.act === "merge";
       return `${be(first, "has", "have")} to be ${over(first)} first${ready ? ", and that can happen now" : ""}`;
     }
     if (circle.length) return `With ${listed(circle.map(refText))} the order goes in a circle, so decide what comes first`;
@@ -897,7 +901,7 @@ export class Model {
   }
 
   /**
-   * Pull requests by others that have nothing to do with the user yet. In `unasked` nobody was asked for a review, so they
+   * Pull requests by others that have nothing to do with the user yet. In `unasked` nobody was asked by name, so they
    * lie there until somebody notices. In `elsewhere` somebody else has the ball.
    */
   private around(shown: Set<Key>): { unasked: Duty[]; elsewhere: Duty[] } {
@@ -910,10 +914,12 @@ export class Model {
       if (!n || p.author === this.w.me || p.author === DEPENDABOT || shown.has(p.key)) continue;
       const x: Duty = { key: p.key, ...n, weight: this.behind(p.key) };
       const mine = p.reviews.find((r) => r.by === this.w.me);
-      const read = !!mine && (mine.commit === p.head || mine.at >= last(p));
+      // The dates of commits are whatever their author's computer says.
+      const read = !!mine && (mine.commit ? mine.commit === p.head : mine.at >= last(p));
       if (n.act === "ask" && !read) {
         const said = uniq(p.reviews.map((r) => r.by).filter((u) => u !== p.author && u !== this.w.me));
         const why = [
+          p.askedTeam && "only a team was asked",
           said.length ? `${listed(said)} ${said.length === 1 ? "has" : "have"} looked at it` : "nobody has looked at it",
           mine && "new commits since your review",
           `opened ${age(p.created, this.now)}`,

@@ -227,6 +227,12 @@ export function Compose({ c }: { c: Composer }) {
   const theirs = c.kind === "work" && c.key ? m.issue(c.key) : undefined;
   // Decided when it opens: the dialog must not turn into another one while the user writes.
   const [who, setWho] = useState(() => (theirs && m.state(theirs) === "taken" ? m.others(theirs) : []));
+  const field = useRef<HTMLTextAreaElement>(null);
+  const warned = useRef(who.length > 0);
+  // The button that had the focus is gone, and what comes next is the text.
+  useEffect(() => {
+    if (warned.current && !who.length) field.current?.focus();
+  }, [who]);
   const link = useDispatcher();
   const [text, setText] = useState(() => (c.key ? m.brief(c.kind, c.key) : ""));
   const [busy, setBusy] = useState(false);
@@ -284,6 +290,7 @@ export function Compose({ c }: { c: Composer }) {
           <label>
             What it should do
             <textarea
+              ref={field}
               value={text}
               onChange={(e) => setText(e.target.value)}
               rows={6}

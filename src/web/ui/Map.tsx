@@ -22,6 +22,13 @@ function wrap(s: string, n: number): string[] {
   }
   return o;
 }
+/** One line above the title. A name can be as long as the column, and what waits matters as well. */
+function above(who: string[], waits: string | false): string {
+  const more = who.length > 1 ? ` +${who.length - 1}` : "";
+  const room = 27 - more.length - (waits ? waits.length + 3 : 0);
+  const name = who[0] ?? "";
+  return [name && (name.length > room ? `${name.slice(0, room - 1)}…` : name) + more, waits].filter(Boolean).join(" · ");
+}
 function layout(m: Model, plan: string, all: boolean) {
   const line = m.line(plan);
   const show = all || !line.some((s) => s.state !== "done");
@@ -153,7 +160,7 @@ export function PlanMap({ id, all }: { id: string; all: boolean }) {
           const others = issue && st !== "pr" ? m.others(issue) : [];
           const w = !issue || st === "ready" || st === "taken" ? m.behind(k) : 0;
           const waits = w > 0 && `${w === 1 ? "1 waits" : `${w} wait`} on it`;
-          const says = [others.length > 0 && others.join(", "), waits].filter(Boolean).join(" · ");
+          const says = above(others, waits);
           return (
             <g
               key={id + k}

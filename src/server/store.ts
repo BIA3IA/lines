@@ -109,7 +109,7 @@ export class Store {
   private stamps = new Map<string, string>();
   private linked = new Map<string, string>();
   private people: string[] = [];
-  private derived: (ReturnType<typeof derive> & ReturnType<typeof reviewers>) | null = null;
+  private derived: (ReturnType<typeof derive> & ReturnType<typeof reviewers> & { tied: Set<Key> }) | null = null;
   private listeners = new Set<() => void>();
   private pages = new Set<() => void>();
   version = Date.now();
@@ -294,15 +294,24 @@ export class Store {
   openPullIds = () => [...this.raws.values()].filter((r) => r.__typename === "PullRequest" && r.state === "OPEN").map((r) => r.id);
   githubState = (key: Key) => this.raws.get(key)?.state;
 
+  /** What an order or an open to-do is about. GitHub's side of it has to stay in view, however long nobody touches it. */
+  private tied(tasks: Task[]): Set<Key> {
+    const l = tasks.flatMap((t) => (t.state === "done" ? [] : [...t.gates, ...(t.after ?? afterIn(t, (k) => this.raws.has(k)))]));
+    for (const o of this.orders()) l.push(o.first, o.next);
+    return new Set(l.filter((k) => this.githubState(k) === "OPEN"));
+  }
+
   world(): World {
-    if (!this.derived) {
+    const saved = this.all<Task>("tasks");
+    const tied = this.tied(saved);
+    if (!this.derived || [...tied].some((k) => !this.derived?.tied.has(k))) {
       const raws = [...this.raws.values()];
-      this.derived = { ...derive(raws, this.people, Date.now(), this.setups()), ...reviewers(raws, this.people) };
+      this.derived = { ...derive(raws, this.people, Date.now(), this.setups(), tied), ...reviewers(raws, this.people), tied };
     }
     const { plans, items, team, reviewers: usual } = this.derived;
     const planOf = new Map(items.map((i) => [i.key, i.plan]));
     // A to-do moves along when the issue it comes from gets a plan.
-    const tasks = this.all<Task>("tasks").map((t) => ({
+    const tasks = saved.map((t) => ({
       ...t,
       plan: planOf.get(t.from ?? "") ?? t.plan,
       after: t.after ?? afterIn(t, (k) => planOf.has(k)),
@@ -508,7 +517,7 @@ export class Store {
   updateRun(i: string, p: Partial<Run>): Run {
     const was = this.getRun(i);
     // The looks for its thread are over, and so is what they waited for.
-    const found = p.thread && !was.thread ? { tried: null, tries: 0, notBefore: null } : {};
+    const found = p.thread && !was.thread ? { tried: null, tries: 0, notBefore: null, was: undefined } : {};
     const r = { ...was, ...found, ...p, updated: now() };
     if (r.state !== "working") r.waiting = false;
     this.db.transaction(() => {
@@ -528,12 +537,19 @@ export class Store {
    * better. False: nobody wants it any more.
    */
   attempt(i: string, asks?: boolean, previous?: string, observed: Observation = {}): boolean {
+    // The user can ignore an order after a poll has handed out what it led to.
+    if (!previous) this.withdrawWakes();
     // Another poll may have handed out the same job. Only the dispatcher that advances its attempt can send it.
     const tried = new Date(Math.max(Date.now(), previous ? Date.parse(previous) + 1 : 0)).toISOString();
     const x = this.outbox().find((o) => o.id === i);
     if (x) {
       if (x.tried !== previous) return false;
       const { notBefore: _, ...rest } = x;
+      // Sent again, because it hadn't arrived. So a report since then was about something else, and the round is still to come.
+      if (previous && x.type === "wake") {
+        this.uncheck(x);
+        if (this.getRun(x.run).state === "watching") this.updateRun(x.run, { state: "working" });
+      }
       this.put("outbox", { ...rest, tried, tries: (x.tries ?? 0) + 1, asks, threadRun: observed.threadRun } as Outgoing);
       return true;
     }
@@ -574,6 +590,7 @@ export class Store {
     const what = x.type === "say" ? "your answer" : "the last message";
     this.db.transaction(() => {
       this.sent(i);
+      this.uncheck(x);
       this.addNote({
         run: x.run,
         on: this.getRun(x.run).on,
@@ -589,6 +606,7 @@ export class Store {
     const r = this.getRun(x.run);
     this.db.transaction(() => {
       this.sent(i);
+      this.uncheck(x);
       if (r.state === "working" || r.state === "question") this.updateRun(r.id, { state: "failed", error, seen: false });
       else this.addNote({ run: r.id, on: r.on, kind: "warning", text: error });
     })();
@@ -731,13 +749,15 @@ export class Store {
     const r = this.getRun(i);
     const on = !!r.follow && !p.failed && !p.finished;
     const ended = now();
-    // It was woken because these went in first, and now it's done with that. Not if it reports before it has the message.
-    const landed = p.failed || this.outbox().some((x) => x.run === i && x.type === "wake") ? [] : (r.follow?.landed ?? []);
+    // A round that Naydra hasn't begun to send is still to come, so this report is about something else.
+    const ahead = this.outbox().some((x) => x.run === i && x.type === "wake" && !x.tried);
+    // It was woken because these went in first, and now it's done with that.
+    const landed = p.failed || ahead ? [] : (r.follow?.landed ?? []);
     if (landed.length)
       for (const o of this.orders())
         if (o.next === r.pr && landed.includes(o.first) && !o.checked) this.put("orders", { ...o, checked: ended } as MergeOrder);
     const done = this.updateRun(i, {
-      state: p.failed ? "failed" : on ? "watching" : "reported",
+      state: p.failed ? "failed" : !on ? "reported" : ahead ? "working" : "watching",
       summary: p.summary,
       error: p.failed ? p.summary : null,
       links: p.links ?? r.links,
@@ -767,17 +787,47 @@ export class Store {
         follow,
         woken: now(),
         reviewRound: undefined,
-        ...(started ? { state: "working" as const } : { state: "queued" as const, brief: text }),
+        ...(started ? { state: "working" as const } : { state: "queued" as const, brief: text, was: { brief: r.brief, follow: r.follow } }),
       });
     })();
   }
-  /** Nobody has begun to send this round, and one of its reasons is gone. If there are others, they make a new one. */
-  unwake(x: Outgoing) {
+  /** What a wake says went in first, and the agent didn't know before. */
+  private told = (r: Run, was?: Follow | null) => (r.follow?.landed ?? []).filter((k) => !was?.landed?.includes(k));
+  /**
+   * The user can ignore an order, and an agent can take it back, before Naydra begins to send what it led to. Then nothing
+   * went in "first". The agent goes back to how it was, and whatever else is new makes another round.
+   */
+  withdrawWakes() {
+    const wakes = this.outbox().flatMap((x) =>
+      x.type === "wake" && !x.tried && x.was ? [{ r: this.getRun(x.run), was: { follow: x.was }, x }] : [],
+    );
+    const launches = this.activeRuns().flatMap((r) =>
+      r.state === "queued" && !r.thread && !r.tried && r.was ? [{ r, was: r.was, x: undefined }] : [],
+    );
+    const list = [...wakes, ...launches].filter(
+      ({ r, was }) => ["queued", "working", "watching"].includes(r.state) && this.told(r, was.follow).length,
+    );
+    if (!list.length) return;
+    const m = this.model();
+    for (const { r, was, x } of list) {
+      const p = r.pr ? m.pull(r.pr) : undefined;
+      const landed = p && m.turn(p).landed.map((q) => q.key);
+      if (!landed || this.told(r, was.follow).every((k) => landed.includes(k))) continue;
+      this.db.transaction(() => {
+        if (x) this.sent(x.id);
+        const follow = was.follow && { ...was.follow, nudge: r.follow?.nudge ?? was.follow.nudge };
+        this.updateRun(r.id, { ...was, state: "watching", follow, was: undefined });
+      })();
+    }
+  }
+  /** This wake never arrived, so a report since then can't have been about what it says went in first. */
+  private uncheck(x: Outgoing) {
+    if (x.type !== "wake" || !x.tried) return;
     const r = this.getRun(x.run);
-    this.db.transaction(() => {
-      this.sent(x.id);
-      if (x.was && r.follow) this.updateRun(r.id, { state: "watching", follow: { ...x.was, nudge: r.follow.nudge ?? x.was.nudge } });
-    })();
+    const told = this.told(r, x.was);
+    for (const o of this.orders())
+      if (o.next === r.pr && told.includes(o.first) && o.checked && o.checked >= x.tried)
+        this.put("orders", { ...o, checked: undefined } as MergeOrder);
   }
   /** The agent was busy with something else, or it didn't work and is worth another try. */
   notNow(o: string, at = Date.now(), error?: string) {
@@ -785,6 +835,7 @@ export class Store {
     // Dropped while Naydra had it. The jobs behind it still have to be done.
     if (!x) return;
     this.sent(o);
+    this.uncheck(x);
     if (x.type === "assign" || x.type === "settle") {
       if (error && x.type === "settle") console.warn("settle:", error);
       // Settling can wait for as long as T3 Code is down: a thread that is gone doesn't come back here.
