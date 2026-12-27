@@ -2,15 +2,16 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
-import { COMMIT_SHA, keyUrl, type Model, pullIn } from "../shared/logic";
-import type { Key, Run } from "../shared/types";
+import { COMMIT_SHA, keyUrl, listed, type Model, pullIn } from "../shared/logic";
+import type { Key, Pull, Run } from "../shared/types";
 import { checkPlan, PlanInput, setUpPlan } from "./plans";
 import { Conflict, NotFound, type Store } from "./store";
 
 const INSTRUCTIONS = `Lines is the user's overview of PoliNetwork's work: pull requests, issues, plans, and things to do outside GitHub. What you write here appears in their app at once, so use it instead of long chat messages.
 
 - Start with lines_context to see an item's plan, what it blocks, open to-dos and what other agents already noted.
-- lines_todo: something only a person can do or decide (ask the Direttivo, check with a real account, run something in production). One to-do per action. Include a message ready to send when somebody has to be asked. Check lines_context first so you don't add one twice.
+- lines_todo: something only a person can do or decide (ask the Direttivo, check with a real account, run something in production). One to-do per action. Include a message ready to send when somebody has to be asked. Check lines_context first so you don't add one twice. If its order with a merge matters, always say so: "gates" for the pull requests that mustn't be merged before it, "after" for those that have to be merged first. The user sees it next to the merge button only then. So open your pull request first, then add the to-do.
+- lines_merge_order: two or more open pull requests that should be merged one after the other, because they conflict, change the same thing, or one builds on the other. GitHub shows each of them as ready, so the user can't know. Call it as soon as you find out, not only in a comment or your report, and also if another agent works on the other one.
 - lines_plan: whenever you create or reorganise a roadmap, link its issues on GitHub first (sub-issues, and "blocked by" for their order), then call this with the roadmap issue. It gives the plan a short name, a colour and its scopes, and tells you which links are still missing. Use it too when a plan of somebody else looks wrong.
 - lines_note: a fact worth keeping about an item, or progress on long work. Not every step.
 - For a choice that is the user's, use your own question tool: Lines shows them that this thread waits. Without one, use lines_ask and end your turn: the answer arrives as a new message in this thread.
@@ -40,7 +41,13 @@ function context(m: Model, k: Key) {
     author: i.author,
     plan: plan && { id: plan.id, name: plan.name, root: plan.root, finished: m.finished(plan.id) ?? undefined },
     ...(i.type === "issue"
-      ? { state: m.state(i), waitsOn: m.blockers(i).map(short), pullRequests: m.solving(k).map((p) => short(p.key)) }
+      ? {
+          // taken: somebody else is on it, so don't start.
+          state: m.state(i),
+          assignedTo: i.assignees,
+          waitsOn: m.blockers(i).map(short),
+          pullRequests: m.solving(k).map((p) => short(p.key)),
+        }
       : {
           state: i.state,
           needs: need && { action: need.verb, why: need.why, from: need.by },
@@ -53,9 +60,11 @@ function context(m: Model, k: Key) {
             findings: i.rabbit.findings,
           },
           descriptionWarns: i.warning,
+          // Pull requests and to-dos in one line: what should happen before this is merged, and what after.
+          mergeOrder: mergeOrder(m, i),
         }),
     opensTheWayTo: m.dependents(k).map(short),
-    todos: m.tasksOn(k).map((t) => ({ id: t.id, title: t.title, who: t.who, state: t.state })),
+    todos: m.tasksOn(k).map((t) => ({ id: t.id, title: t.title, who: t.who, state: t.state, gates: t.gates, after: t.after })),
     notes: m
       .notesOn(k)
       .slice(0, 10)
@@ -69,8 +78,45 @@ function context(m: Model, k: Key) {
   };
 }
 
+function mergeOrder(m: Model, p: Pull) {
+  const { before, after } = m.steps(p);
+  const { landed } = m.turn(p);
+  const about = (k: Key) => {
+    const o = m.between(p.key, k);
+    return { key: k, title: m.title(k), ...(o ? { must: o.must, because: o.why } : {}) };
+  };
+  if (!before.length && !after.length && !landed.length) return undefined;
+  return { before: before.map(about), justMerged: landed.map((x) => about(x.key)), after: after.map(about) };
+}
+
+/** The other open pull requests that a report puts in an order with its own, although Lines knows nothing about one. */
+function unsaid(m: Model, pr: Key, summary: string): Key[] {
+  if (!m.isOpen(pr)) return [];
+  const own = pr.split("#")[0];
+  const found = new Set<Key>();
+  for (const line of summary.split(/\n|(?<=[.!?])\s/)) {
+    if (!/\b(before|after|first|second|order|conflicts?|once)\b/i.test(line)) continue;
+    for (const [, repo, n] of line.matchAll(/([\w.-]+)?#(\d+)\b/g)) {
+      const k = `${repo ?? own}#${n}`;
+      if (k !== pr && m.pull(k) && m.isOpen(k) && !m.between(pr, k) && !m.leads(pr, k) && !m.leads(k, pr)) found.add(k);
+    }
+  }
+  return [...found];
+}
+
+interface NewTodo {
+  run?: string;
+  title: string;
+  who: string;
+  why: string;
+  detail: string;
+  on?: string;
+  gates: string[];
+  after?: string[];
+  message?: string;
+}
 interface Hooks {
-  /** Reads GitHub again soon. */
+  /** Reads GitHub again soon. Whoever waits for it knows when that is done. */
   poke: () => unknown;
   /** Reads an issue and everything below it now. */
   look: (root: Key) => Promise<void>;
@@ -94,6 +140,19 @@ function build(store: Store, { poke, look }: Hooks): McpServer {
     if (k && !store.model().byKey.has(k)) throw new NotFound(`${k} isn't in Lines. Check the repo name and number.`);
     return k ?? null;
   };
+  /** An agent speaks of the pull request it has just opened before Lines has read it. A read under way may be too early for it. */
+  const met = async (...keys: (string | undefined)[]) => {
+    for (let n = 0; n < 2 && keys.some((k) => k && !store.model().byKey.has(k)); n++) await poke();
+    for (const k of keys) known(k);
+  };
+  const oneOrder = (gates: string[], after: string[]) => {
+    const both = gates.find((k) => after.includes(k));
+    if (both) throw new Conflict(`${both} can't be in both: "gates" is merged after this to-do, "after" before it.`);
+    const m = store.model();
+    for (const g of gates)
+      for (const a of after)
+        if (m.leads(g, a)) throw new Conflict(`${g} goes before ${a} already, so this can't come after ${a} and before ${g}.`);
+  };
   const alive = (r: Run) => {
     if (r.state === "cancelled") throw new Conflict("The user cancelled this run. Stop working on it.");
   };
@@ -115,6 +174,7 @@ function build(store: Store, { poke, look }: Hooks): McpServer {
       return {
         needsTheUser: d.todo.map(line),
         userWaitsOn: d.wait.map(line),
+        byHandAfterAMerge: d.later.map(line),
         canStart: m
           .ready()
           .slice(0, 15)
@@ -143,7 +203,18 @@ function build(store: Store, { poke, look }: Hooks): McpServer {
           .default("")
           .describe("What they need to know to do it, in Markdown: numbered steps, links to the exact pages, commands in code blocks"),
         on: key.optional().describe("The PR or issue it comes from"),
-        gates: z.array(key).max(20).default([]).describe("PRs and issues that can't move until this is done"),
+        gates: z
+          .array(key)
+          .max(20)
+          .default([])
+          .describe("PRs that mustn't be merged, and issues that can't move, until this is done. Not the PR that has to be merged first"),
+        after: z
+          .array(key)
+          .max(20)
+          .optional()
+          .describe(
+            "PRs that have to be merged before this can be done, also if it waits for their deployment. It stays off the user's list until then, and comes up right after the merge",
+          ),
         message: z
           .string()
           .max(4000)
@@ -151,10 +222,11 @@ function build(store: Store, { poke, look }: Hooks): McpServer {
           .describe("Text ready to send to whoever has to be asked, in their language (Italian for the Direttivo)"),
       },
     },
-    safe((a: { run?: string; title: string; who: string; why: string; detail: string; on?: string; gates: string[]; message?: string }) => {
+    safe(async (a: NewTodo) => {
       const r = theRun(a.run);
-      const from = known(a.on) ?? r?.on ?? null;
-      a.gates.forEach(known);
+      await met(a.on, ...a.gates, ...(a.after ?? []));
+      oneOrder(a.gates, a.after ?? []);
+      const from = a.on ?? r?.on ?? null;
       const m = store.model();
       const twin = m.w.tasks.find((t) => t.state !== "done" && t.from === from && t.title.toLowerCase() === a.title.toLowerCase());
       if (twin) throw new Conflict(`This to-do already exists: ${twin.id}`);
@@ -167,11 +239,17 @@ function build(store: Store, { poke, look }: Hooks): McpServer {
         plan: (from && m.planOf(from)) || "other",
         from,
         gates: a.gates,
+        after: a.after,
         message: a.message ?? null,
         origin: "agent",
         run: r?.id ?? null,
       });
-      return { id: t.id, status: "On the user's list" };
+      const { first, next } = store.model().order(store.world().tasks.find((x) => x.id === t.id) ?? t);
+      return {
+        id: t.id,
+        status: first.length ? `Kept for later: it comes up when ${first.join(" and ")} is merged` : "On the user's list",
+        ...(next.length ? { holdsUp: next } : {}),
+      };
     }),
   );
 
@@ -186,14 +264,72 @@ function build(store: Store, { poke, look }: Hooks): McpServer {
         why: z.string().max(160).optional(),
         detail: z.string().max(6000).optional(),
         message: z.string().max(4000).optional(),
-        gates: z.array(key).max(20).optional(),
+        gates: z.array(key).max(20).optional().describe("What mustn't be merged or started before it"),
+        after: z.array(key).max(20).optional().describe("What has to be merged before it. An empty list: nothing"),
         state: z.enum(["todo", "asked", "done"]).optional(),
       },
     },
-    safe(({ id, ...p }: { id: string; gates?: string[] }) => {
-      p.gates?.forEach(known);
+    safe(async ({ id, ...p }: { id: string; gates?: string[]; after?: string[] }) => {
+      await met(...(p.gates ?? []), ...(p.after ?? []));
+      const old = store.getTask(id);
+      oneOrder(p.gates ?? old.gates, p.after ?? old.after ?? []);
       store.updateTask(id, Object.fromEntries(Object.entries(p).filter(([, v]) => v !== undefined)));
       return "Updated";
+    }),
+  );
+
+  s.registerTool(
+    "lines_merge_order",
+    {
+      title: "Say which pull request goes first",
+      description:
+        "The order in which open pull requests should be merged. While the first can be merged, the user is told to leave the others. After it is, the agent that looks after the next one is woken to bring it up to date. To-dos keep their own order: use lines_todo for those.",
+      inputSchema: {
+        run,
+        order: z.array(key).min(2).max(10).describe('The pull requests, first to last: ["backend#315", "backend#316"]'),
+        why: z
+          .string()
+          .min(3)
+          .max(160)
+          .describe(
+            'Goes on after "backend#315 goes first because", for example "both change the same four files, and #316 is easier to fix"',
+          ),
+        rule: z
+          .enum(["better", "must", "none"])
+          .default("better")
+          .describe(
+            "better: either way works, and this one is less trouble, as with most conflicts. must: something breaks or is wrong the other way round. none: takes back what was said about these",
+          ),
+      },
+    },
+    safe(async ({ run: i, order, why, rule }: { run?: string; order: string[]; why: string; rule: "better" | "must" | "none" }) => {
+      const r = theRun(i);
+      if (r) alive(r);
+      if (new Set(order).size < order.length) throw new Conflict("A pull request can only be in the list once.");
+      await met(...order);
+      const m = store.model();
+      const wrong = order.filter((k) => !m.pull(k));
+      if (wrong.length) throw new Conflict(`${wrong.join(", ")} isn't a pull request. The order of issues is "blocked by" on GitHub.`);
+      const pairs = order.slice(1).map((k, n) => [order[n] as Key, k] as const);
+      if (rule === "none") {
+        const old = pairs.flatMap(([a, b]) => m.between(a, b) ?? []);
+        for (const o of old) store.dropOrder(o.id);
+        return old.length ? "Taken back. Each can be merged when it's ready." : "There was no order between them.";
+      }
+      const over = order.filter((k) => !m.isOpen(k));
+      if (over.length) throw new Conflict(`${over.join(" and ")} isn't open any more. Leave it out.`);
+      for (const [n, a] of order.entries())
+        for (const b of order.slice(n + 1))
+          if (m.leads(b, a)) {
+            const o = m.between(b, a);
+            throw new Conflict(
+              `Lines has it the other way round: ${b} goes before ${a}${o ? ` because ${o.why}` : ", with other steps in between"}. If that is wrong, ${o ? 'take it back with rule "none" first' : "look at both with lines_context"}. If you aren't sure, ask the user.`,
+            );
+          }
+      const saved = pairs.map(([a, b]) => store.putOrder(a, b, why.trim().replace(/\.$/, ""), rule === "must", r?.id ?? null));
+      const off = saved.filter((o) => o.ignored).map((o) => `${o.first} before ${o.next}`);
+      if (off.length) return `Saved, but the user has decided not to follow this: ${off.join(", ")}. Leave it at that.`;
+      return `The user sees that the order is ${listed(order)}.`;
     }),
   );
 
@@ -324,9 +460,22 @@ function build(store: Store, { poke, look }: Hooks): McpServer {
           pushed: a.pushed,
         });
         poke();
-        return done.state === "watching"
-          ? "The user has your report. End your turn: Lines writes to you here when something happens on the pull request."
-          : "The user has your report";
+        // Written before there was a pull request, or without a thought for it. Only the agent can tell.
+        const loose = done.pr
+          ? store.world().tasks.filter((t) => t.run === done.id && t.state !== "done" && !t.gates.length && !t.after?.length)
+          : [];
+        const others = done.pr ? unsaid(store.model(), done.pr, a.summary) : [];
+        return [
+          "The user has your report.",
+          others.length &&
+            `It mentions ${listed(others)}. If ${done.pr} should be merged before or after ${others.length === 1 ? "it" : "one of them"}, say so with lines_merge_order: the user doesn't see it next to the merge otherwise.`,
+          loose.length &&
+            `Your to-do ${loose.map((t) => `"${t.title}" (${t.id})`).join(" and ")} doesn't say if it comes before or after merging ${done.pr}. If that matters, set "gates" or "after" with lines_update_todo.`,
+          done.state === "watching" &&
+            `${loose.length || others.length ? "Then end" : "End"} your turn: Lines writes to you here when something happens on the pull request.`,
+        ]
+          .filter(Boolean)
+          .join(" ");
       },
     ),
   );

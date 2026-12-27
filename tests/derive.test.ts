@@ -1,5 +1,5 @@
-import { expect, test } from "bun:test";
-import { derive, excerpt, liftTime, shortTitle, warning } from "../src/server/derive";
+import { describe, expect, test } from "bun:test";
+import { afterIn, derive, excerpt, liftTime, shortTitle, warning } from "../src/server/derive";
 import { Model } from "../src/shared/logic";
 import type { Pull } from "../src/shared/types";
 import { issue, LIMITED, pull, store } from "./helpers";
@@ -65,4 +65,27 @@ test("texts", () => {
     "This changes how the menu is drawn.",
   );
   expect(warning("> [!CAUTION]\n> Might break things\n> badly\n\nok")).toBe("Might break things badly");
+});
+
+describe("what a to-do comes after, when only its text says so", () => {
+  const after = (o: Partial<Record<"title" | "why" | "detail", string>>, gates: string[] = []) =>
+    afterIn({ title: "Do it", why: "", detail: "", gates, ...o }, (k) => k !== "web#404");
+  test("the ways agents write it", () => {
+    expect(after({ detail: "After backend#1 is deployed:\n\n1. Do this" })).toEqual(["backend#1"]);
+    expect(after({ detail: "Once https://github.com/PoliNetworkOrg/web/pull/2 is merged and deployed, tag it." })).toEqual(["web#2"]);
+    expect(after({ title: "Release 0.1.1 after polinet.cc#61 is live" })).toEqual(["polinet.cc#61"]);
+    expect(after({ why: "Only when web#2 and admin#3 are merged" })).toEqual(["web#2", "admin#3"]);
+    expect(after({ detail: "After merging backend#1, turn it on" })).toEqual(["backend#1"]);
+    expect(after({ detail: "Once you’re back, wait until PR web#2 is finally in production." })).toEqual(["web#2"]);
+  });
+  test("what doesn't mean it", () => {
+    expect(after({ detail: "Merge web#2 right after: the policy says so until backend#1 changes" })).toEqual([]);
+    expect(after({ detail: "The draft in admin#3 waits for this. It has been live for a while" })).toEqual([]);
+    expect(after({ detail: "After updating the policy, merge web#2 and check that it is live" })).toEqual([]);
+    // Only one of its steps.
+    expect(after({ detail: "In this order:\n\n1. Publish the text\n2. After web#2 is merged, turn it on" })).toEqual([]);
+    expect(after({ detail: "After web#404 is merged" })).toEqual([]);
+    // What the agent said counts more.
+    expect(after({ detail: "After web#2 is merged" }, ["web#2"])).toEqual([]);
+  });
 });

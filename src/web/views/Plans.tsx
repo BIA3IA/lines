@@ -2,17 +2,24 @@ import { motion } from "motion/react";
 import { age, type Model, plural, refText } from "../../shared/logic";
 import type { Action, Plan } from "../../shared/types";
 import { calm, set, toPlan, useModel, useUI } from "../state";
-import { cx, Face, Flaps, Flow, flow, GitHubLink, Go, Item, planStyle, Ring, Row, Section, Strip, Swap } from "../ui/bits";
+import { cx, Face, Flaps, Flow, flow, GitHubLink, Go, Half, Item, onIt, planStyle, Ring, Row, Section, Strip, Swap } from "../ui/bits";
 import { Icon } from "../ui/icons";
 import { PlanMap } from "../ui/Map";
 
 const LEGEND: [string, React.ReactNode][] = [
   ["Done", <circle key="a" cx="14" cy="14" r="8" fill="var(--c)" />],
   ["Has an open PR", <circle key="b" cx="14" cy="14" r="8" fill="var(--ink)" stroke="var(--c)" strokeWidth="4" />],
+  [
+    "Somebody else is on it",
+    <g key="h">
+      <circle cx="14" cy="14" r="8" fill="var(--panel)" stroke="var(--c)" strokeWidth="4" />
+      <Half />
+    </g>,
+  ],
   ["Can start", <circle key="c" cx="14" cy="14" r="8" fill="var(--panel)" stroke="var(--c)" strokeWidth="4" />],
   ["Blocked", <circle key="d" cx="14" cy="14" r="6" fill="var(--panel)" stroke="var(--stream)" strokeWidth="3" />],
   ["Agent on it", <circle key="g" className="agent" cx="14" cy="14" r="11" />],
-  ["Outside GitHub", <path key="e" d="M14 4l10 10-10 10L4 14z" fill="url(#g-decide)" />],
+  ["To do by hand", <path key="e" d="M14 4l10 10-10 10L4 14z" fill="url(#g-decide)" />],
   ["From another plan", <rect key="f" x="3" y="3" width="22" height="22" rx="7" fill="none" stroke="var(--stream)" strokeWidth="2.5" />],
 ];
 
@@ -108,7 +115,7 @@ export function Plans() {
                   ) : (
                     <>
                       <span>
-                        <b>{n("ready") + n("pr")}</b> can move
+                        <b>{n("ready") + n("taken") + n("pr")}</b> can move
                       </span>
                       <span>
                         <b>{n("blocked")}</b> blocked
@@ -270,20 +277,25 @@ function PlanPage({ id }: { id: string }) {
         <Section key="loose" title="Open issues">
           <div className="rows">
             <Flow>
-              {loose.map((i) => (
-                <Row
-                  key={i.key}
-                  min
-                  d={{
-                    key: i.key,
-                    act: "start",
-                    verb: "",
-                    by: [],
-                    weight: 0,
-                    why: `${refText(i.key)}, ${i.assignees.join(", ") || "unassigned"}`,
-                  }}
-                />
-              ))}
+              {loose.map((i) => {
+                const st = m.state(i);
+                const others = m.others(i);
+                return (
+                  <Row
+                    key={i.key}
+                    min
+                    side={others[0] && <Face u={others[0]} />}
+                    d={{
+                      key: i.key,
+                      act: st === "ready" ? "start" : st === "blocked" ? "stop" : "wait",
+                      verb: "",
+                      by: [],
+                      weight: 0,
+                      why: `${refText(i.key)}, ${st === "pr" ? "has an open pull request" : others.length ? onIt(others) : i.assignees.length ? "assigned to you" : "unassigned"}`,
+                    }}
+                  />
+                );
+              })}
             </Flow>
           </div>
         </Section>

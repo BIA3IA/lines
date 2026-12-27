@@ -11,7 +11,7 @@ const syncer = new Syncer(store);
 const app = createApp({
   store,
   auth: auth(),
-  poke: () => void syncer.now(),
+  poke: () => syncer.now(),
   look: (root) => syncer.look(root),
   dist: resolve(import.meta.dir, "../../dist"),
   webhookSecret: env.webhookSecret,

@@ -152,12 +152,31 @@ export interface Task {
   from: Key | null;
   /** What can't move until this is done. */
   gates: Key[];
+  /** What has to be merged or closed before this can be done. Without it, Lines looks for it in the text. */
+  after?: Key[];
   /** Text ready to send. */
   message: string | null;
   state: "todo" | "asked" | "done";
   /** "agent" when one wrote it. */
   origin: "agent" | "you" | "import";
   run: string | null;
+  created: string;
+  updated: string;
+}
+
+/** Two pull requests that should be merged one after the other. GitHub has no place for that, so agents tell Lines. */
+export interface MergeOrder {
+  id: string;
+  first: Key;
+  next: Key;
+  /** Goes on after "… goes first because". */
+  why: string;
+  /** Something breaks the other way round. Otherwise it's only the better order. */
+  must: boolean;
+  /** The runs that said so. */
+  runs: string[];
+  /** The user doesn't want to follow it. */
+  ignored?: boolean;
   created: string;
   updated: string;
 }
@@ -189,6 +208,8 @@ export interface Follow {
   nudge: string | null;
   /** The reviewer knows that the author asked for another look. GitHub doesn't say when they asked. */
   asked?: boolean;
+  /** Pull requests that had to be merged before this one, and the agent knows that they are. */
+  landed?: Key[];
   rounds: number;
 }
 
@@ -286,6 +307,8 @@ export interface World {
   /** Who has reviewed in each repo lately, most often first. */
   reviewers: Record<string, string[]>;
   tasks: Task[];
+  /** Which pull request goes before which. A copy that a browser saved earlier doesn't have it. */
+  orders?: MergeOrder[];
   runs: Run[];
   questions: Question[];
   notes: Note[];

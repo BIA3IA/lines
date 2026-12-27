@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef } from "react";
 import { doing, type Model, uniq } from "../../shared/logic";
 import type { Key } from "../../shared/types";
 import { calm, select, useModel, useUI } from "../state";
-import { Glyph, planStyle } from "./bits";
+import { Glyph, onIt, planStyle } from "./bits";
 
 const CW = 236;
 const RH = 80;
@@ -28,7 +28,8 @@ function layout(m: Model, plan: string, all: boolean) {
   const own = new Set(line.map((s) => s.issue.key));
   const nodes = line.filter((s) => show || s.state !== "done").map((s) => s.issue.key);
   const keys = new Set<Key>(nodes);
-  const tasks = m.w.tasks.filter((t) => t.state !== "done" && t.gates.some((g) => keys.has(g)));
+  // What holds up an issue here, and what is left to do after a merge, also when the issue itself is done and gone.
+  const tasks = m.w.tasks.filter((t) => t.state !== "done" && (t.gates.some((g) => keys.has(g)) || (t.plan === plan && !!t.after?.length)));
   for (const k of [...nodes])
     for (const b of m.issue(k)?.blockedBy ?? [])
       if (!keys.has(b) && (m.isOpen(b) || show)) {
@@ -41,7 +42,7 @@ function layout(m: Model, plan: string, all: boolean) {
   }
   const before = (k: Key): Key[] => {
     const t = m.task(k);
-    if (t) return t.from && keys.has(t.from) ? [t.from] : [];
+    if (t) return uniq([...(t.from ? [t.from] : []), ...m.follows(t)]).filter((b) => keys.has(b) && !t.gates.includes(b));
     return [
       ...(m.issue(k)?.blockedBy ?? []).filter((b) => keys.has(b)),
       ...tasks.filter((x) => x.gates.includes(k)).map((x) => `task:${x.id}`),
@@ -149,7 +150,10 @@ export function PlanMap({ id, all }: { id: string; all: boolean }) {
           const [a, b] = wrap(m.title(k) ?? k, 27);
           const st = issue ? m.state(issue) : null;
           const agent = m.agentsOn(k)[0];
-          const w = !issue || st === "ready" ? m.behind(k) : 0;
+          const others = issue && st !== "pr" ? m.others(issue) : [];
+          const w = !issue || st === "ready" || st === "taken" ? m.behind(k) : 0;
+          const waits = w > 0 && `${w === 1 ? "1 waits" : `${w} wait`} on it`;
+          const says = [others.length > 0 && others.join(", "), waits].filter(Boolean).join(" · ");
           return (
             <g
               key={id + k}
@@ -157,7 +161,7 @@ export function PlanMap({ id, all }: { id: string; all: boolean }) {
               data-key={k}
               tabIndex={0}
               role="button"
-              aria-label={agent ? `${m.title(k)}, ${doing(agent).text}` : m.title(k)}
+              aria-label={[m.title(k), agent && doing(agent).text, others.length > 0 && onIt(others)].filter(Boolean).join(", ")}
               onClick={() => select(k)}
               onKeyDown={(e) => e.key === "Enter" && select(k)}
             >
@@ -172,15 +176,27 @@ export function PlanMap({ id, all }: { id: string; all: boolean }) {
               <svg x={x - 14} y={y - 14} width="28" height="28" viewBox="0 0 28 28" aria-hidden="true">
                 <Glyph k={k} m={m} />
               </svg>
+              {/* A face instead of a stop: this one is theirs. Without the picture, the half-full stop below says the same. */}
+              {others[0] && st === "taken" && !agent && (
+                <image
+                  clipPath="url(#round)"
+                  x={x - 11}
+                  y={y - 11}
+                  width="22"
+                  height="22"
+                  href={`https://github.com/${encodeURIComponent(others[0])}.png?size=66`}
+                />
+              )}
+              {others[0] && st === "taken" && !agent && <circle className="theirs-ring" cx={x} cy={y} r="11.500" />}
               <text x={x - 9} y={y + 30}>
                 {a}
               </text>
               <text x={x - 9} y={y + 45}>
                 {b}
               </text>
-              {w > 0 && (
+              {says && (
                 <text className="opens" x={x + 20} y={y - 9}>
-                  {w === 1 ? "1 waits" : `${w} wait`} on it
+                  {says}
                 </text>
               )}
             </g>

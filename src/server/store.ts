@@ -4,8 +4,8 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { Observation } from "../dispatcher/dispatch";
 import { ACTIVE, connected, isActive, Model, pushedBy } from "../shared/logic";
-import type { Follow, Key, Note, PlanSetup, Question, Run, RunKind, Task, World } from "../shared/types";
-import { derive, reviewers } from "./derive";
+import type { Follow, Key, MergeOrder, Note, PlanSetup, Question, Run, RunKind, Task, World } from "../shared/types";
+import { afterIn, derive, reviewers } from "./derive";
 import { links, type Raw, rawKey, tidy } from "./raw";
 
 /** The first dispatcher that can wake agents and ask for reviews says 2. */
@@ -126,7 +126,7 @@ export class Store {
     this.db.run("PRAGMA journal_mode=WAL");
     this.db.run("CREATE TABLE IF NOT EXISTS gh(key TEXT PRIMARY KEY, json TEXT NOT NULL)");
     // Small documents that always load together: one table each, stored as JSON.
-    for (const t of ["tasks", "runs", "questions", "notes", "outbox", "plans"])
+    for (const t of ["tasks", "runs", "questions", "notes", "outbox", "plans", "orders"])
       this.db.run(`CREATE TABLE IF NOT EXISTS ${t}(id TEXT PRIMARY KEY, created TEXT NOT NULL, json TEXT NOT NULL)`);
     for (const [name, on] of Object.entries(INDEXES)) this.db.run(`CREATE INDEX IF NOT EXISTS ${name} ON ${on}`);
     this.db.run("CREATE TABLE IF NOT EXISTS mine(key TEXT PRIMARY KEY, text TEXT NOT NULL)");
@@ -145,7 +145,7 @@ export class Store {
   set(k: string, v: string) {
     this.db.query("INSERT INTO kv VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").run(k, v);
   }
-  private put(table: "tasks" | "runs" | "questions" | "notes" | "outbox" | "plans", o: { id: string; created?: string }) {
+  private put(table: "tasks" | "runs" | "questions" | "notes" | "outbox" | "plans" | "orders", o: { id: string; created?: string }) {
     this.db
       .query(`INSERT INTO ${table} VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET json=excluded.json`)
       .run(o.id, o.created ?? now(), JSON.stringify(o));
@@ -302,7 +302,11 @@ export class Store {
     const { plans, items, team, reviewers: usual } = this.derived;
     const planOf = new Map(items.map((i) => [i.key, i.plan]));
     // A to-do moves along when the issue it comes from gets a plan.
-    const tasks = this.all<Task>("tasks").map((t) => ({ ...t, plan: planOf.get(t.from ?? "") ?? t.plan }));
+    const tasks = this.all<Task>("tasks").map((t) => ({
+      ...t,
+      plan: planOf.get(t.from ?? "") ?? t.plan,
+      after: t.after ?? afterIn(t, (k) => planOf.has(k)),
+    }));
     const questions = this.all<Question>("questions", 200);
     const open = new Set(items.filter((i) => (i.type === "issue" ? i.open : i.state === "open")).map((i) => i.key));
     for (const t of tasks) if (t.state !== "done") open.add(`task:${t.id}`);
@@ -337,6 +341,7 @@ export class Store {
       team,
       reviewers: usual,
       tasks,
+      orders: this.orders().filter((o) => open.has(o.first) || open.has(o.next)),
       // What is still open needs its history: who gave an issue back, and who was asked for a review already.
       runs,
       questions,
@@ -399,17 +404,56 @@ export class Store {
   }
 
   /* To-dos outside GitHub */
-  addTask(t: Pick<Task, "title" | "why" | "detail" | "who" | "kind" | "plan" | "from" | "gates" | "message" | "origin" | "run">): Task {
+  addTask(
+    t: Pick<Task, "title" | "why" | "detail" | "who" | "kind" | "plan" | "from" | "gates" | "after" | "message" | "origin" | "run">,
+  ): Task {
     const full: Task = { ...t, id: id("t"), state: "todo", created: now(), updated: now() };
     this.put("tasks", full);
     this.changed();
     return full;
   }
-  updateTask(i: string, p: Partial<Pick<Task, "title" | "why" | "detail" | "message" | "state" | "gates">>): Task {
+  getTask = (i: string) => this.one<Task>("tasks", i);
+  updateTask(i: string, p: Partial<Pick<Task, "title" | "why" | "detail" | "message" | "state" | "gates" | "after">>): Task {
     const t = { ...this.one<Task>("tasks", i), ...p, updated: now() };
     this.put("tasks", t);
     this.changed();
     return t;
+  }
+
+  /* Which pull request goes first */
+  orders = () => this.all<MergeOrder>("orders");
+  /**
+   * An agent says that one goes before the other. The agents on both usually do. When one of them says that it has to, the
+   * other can't make it a suggestion by not knowing why.
+   */
+  putOrder(first: Key, next: Key, why: string, must: boolean, run: string | null): MergeOrder {
+    const old = this.orders().find((o) => o.first === first && o.next === next);
+    const runs = [...new Set([...(old?.runs ?? []), ...(run ? [run] : [])])];
+    const known = old?.must && !must && old.runs.some((r) => r !== run);
+    const o: MergeOrder = {
+      id: id("m"),
+      created: now(),
+      ...old,
+      ...(known ? { why: old.why, must: true } : { why, must }),
+      first,
+      next,
+      runs,
+      updated: now(),
+    };
+    this.put("orders", o);
+    this.changed();
+    return o;
+  }
+  /** The user goes their own way, or follows it again. */
+  ignoreOrder(i: string, ignored: boolean): MergeOrder {
+    const o = { ...this.one<MergeOrder>("orders", i), ignored, updated: now() };
+    this.put("orders", o);
+    this.changed();
+    return o;
+  }
+  dropOrder(i: string) {
+    this.db.query("DELETE FROM orders WHERE id=?").run(i);
+    this.changed();
   }
 
   /* Runs */

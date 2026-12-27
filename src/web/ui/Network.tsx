@@ -381,9 +381,15 @@ export function Network() {
               {((q) =>
                 q
                   ? m.need(q)?.verb
-                  : ({ ready: "Can start", blocked: "Blocked", pr: "Has an open PR", done: "Done" } as const)[
-                      m.issue(tip.key) ? m.state(m.issue(tip.key) as never) : "done"
-                    ])(m.pull(tip.key))}
+                  : (
+                      {
+                        ready: "Can start",
+                        taken: "Somebody else is on it",
+                        blocked: "Blocked",
+                        pr: "Has an open PR",
+                        done: "Done",
+                      } as const
+                    )[m.issue(tip.key) ? m.state(m.issue(tip.key) as never) : "done"])(m.pull(tip.key))}
             </small>
           </span>
         </div>

@@ -254,7 +254,7 @@ export function Agents() {
               <Flow>
                 {by.map((t) => (
                   <Item key={t.id}>
-                    <Mini k={`task:${t.id}`} act={t.kind} />
+                    <Mini k={`task:${t.id}`} />
                   </Item>
                 ))}
               </Flow>

@@ -157,7 +157,14 @@ function Shell() {
             exit={{ x: "60%", opacity: 0 }}
             transition={{ type: "spring", stiffness: 260, damping: 27 }}
           >
-            {toast.text}
+            {toast.key ? (
+              <button type="button" onClick={() => select(toast.key as string)}>
+                {toast.text}
+                <Icon n="fwd" />
+              </button>
+            ) : (
+              toast.text
+            )}
           </motion.div>
         )}
       </AnimatePresence>
@@ -179,6 +186,9 @@ export function App() {
             <stop stopColor="#ffe06b" />
             <stop offset="1" stopColor="#ff9f1a" />
           </linearGradient>
+          <clipPath id="round" clipPathUnits="objectBoundingBox">
+            <circle cx="0.5" cy="0.5" r="0.5" />
+          </clipPath>
         </defs>
       </svg>
       <Ambient />

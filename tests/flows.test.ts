@@ -204,7 +204,7 @@ class Sim {
   async mcpData<T>(name: string, args: unknown): Promise<T> {
     return JSON.parse(await this.mcp(name, args)) as T;
   }
-  async mcp(name: string, args: unknown) {
+  async mcp(name: string, args: unknown, wrong = false) {
     const { status, body } = await this.call("POST", "/mcp", {
       jsonrpc: "2.0",
       id: 1,
@@ -213,7 +213,7 @@ class Sim {
     });
     expect(status).toBe(200);
     const { result } = body as { result: { content: { text: string }[]; isError?: boolean } };
-    expect(result.isError).toBeFalsy();
+    expect(!!result.isError).toBe(wrong);
     return result.content[0]?.text ?? "";
   }
   /** The user presses something. Fails loudly unless told that it may be refused. */
@@ -287,7 +287,9 @@ class Sim {
   board = () => this.s.model().board();
   where(k: string) {
     const b = this.board();
-    return (["todo", "agents", "wait", "mine", "ready", "parked"] as const).filter((x) => b[x].some((d) => d.key === k));
+    return (["todo", "agents", "wait", "later", "mine", "ready", "parked", "unasked", "elsewhere"] as const).filter((x) =>
+      b[x].some((d) => d.key === k),
+    );
   }
   why = (k: string) => [...Object.values(this.board())].flat().find((d) => d.key === k) as { why: string; on?: string; verb: string };
 }
@@ -1997,7 +1999,7 @@ describe("the user's own work, and other people's", () => {
       const w = await widget();
       expect(w.counts.merge).toBeUndefined();
       expect(w.next.some((d) => d.key === k)).toBe(false);
-      expect(await x.mcpData("lines_context", { key: k })).toMatchObject({ needs: { action: "Waiting", why } });
+      expect(await x.mcpData("lines_context", { key: k })).toMatchObject({ needs: { action: "Don’t merge yet", why } });
     };
     await blocked("waits on Confirm the date, Verify the import");
     await x.press(`tasks/${external.id}`, { state: "asked" });
@@ -2161,6 +2163,331 @@ describe("the user's own work, and other people's", () => {
   });
 });
 
+describe("by hand, around a merge", () => {
+  const add = (x: Sim, o: object) =>
+    x.mcpData<{ id: string; status: string }>("lines_todo", { title: "Turn on the switch", who: "You", why: "It’s off until then", ...o });
+  const merge = (x: Sim, k: string, at = now()) =>
+    Object.assign(x.pr(k), { state: "MERGED", decision: undefined, merged: at, updated: at });
+  const hand = (x: Sim, k: string) => {
+    const m = x.s.model();
+    const h = m.byHand(m.pull(k) as never);
+    return { before: h.before.map((t) => t.id), after: h.after.map((t) => t.id), also: h.also.map((t) => t.id) };
+  };
+  test("a to-do for after the merge stays away until then, and is the first thing after it", async () => {
+    const x = new Sim();
+    x.addIssue("web#1");
+    x.addIssue("web#2", { blockedBy: ["web#1"] });
+    const k = x.addPull({ author: "me", decision: "APPROVED", closes: ["web#1"] });
+    const other = x.addPull({ author: "me", decision: "APPROVED" });
+    x.read();
+    const { id, status } = await add(x, { on: "web#1", after: [k] });
+    const key = `task:${id}`;
+    expect(status).toContain(k);
+    expect(x.where(key)).toEqual(["later"]);
+    expect(x.why(key).why).toBe(`${k.replace("#", " #")} has to be merged first, and that can happen now`);
+    // It doesn't hold up the merge, and whoever merges knows about it.
+    expect(x.why(k).verb).toBe("Merge");
+    expect(hand(x, k)).toEqual({ before: [], after: [id], also: [] });
+    expect(((await x.call("GET", "/api/widget")).body as Widget).next.map((d) => d.key)).not.toContain(key);
+    x.pr(k).checks = "FAILURE";
+    x.read();
+    expect(x.why(key).why).toEndWith("has to be merged first");
+    merge(x, k);
+    x.read();
+    expect(x.where(key)).toEqual(["todo"]);
+    const { todo } = x.s.model().board();
+    expect(todo.map((d) => d.key).indexOf(key)).toBeLessThan(todo.map((d) => d.key).indexOf(other));
+    expect(todo.find((d) => d.key === key)).toMatchObject({ act: "hand", why: expect.stringContaining("was merged just now") });
+    // Days later it's one to-do among others.
+    merge(x, k, new Date(Date.now() - 5 * 864e5).toISOString());
+    x.read();
+    expect(x.s.model().board().todo.at(-1)?.key).toBe(key);
+    await x.press(`tasks/${id}`, { state: "done" });
+    expect(x.where(key)).toEqual([]);
+    expect(hand(x, k).after).toEqual([]);
+  });
+  test("a to-do for before the merge says so on both sides, also when somebody merges anyway", async () => {
+    const x = new Sim();
+    const k = x.addPull({ author: "me", decision: "REVIEW_REQUIRED", requested: ["anna"] });
+    x.read();
+    const { id } = await add(x, { on: k, gates: [k] });
+    // Not approved yet, but it's good to know before.
+    expect(hand(x, k)).toEqual({ before: [id], after: [], also: [] });
+    x.pr(k).decision = "APPROVED";
+    x.read();
+    expect(x.why(k)).toMatchObject({ verb: "Don’t merge yet", why: "waits on Turn on the switch" });
+    expect(x.where(`task:${id}`)).toEqual(["todo"]);
+    merge(x, k);
+    x.read();
+    expect(x.why(`task:${id}`).why).toContain("was merged without this");
+    expect(hand(x, k).before).toEqual([id]);
+  });
+  test("a to-do between two merges", async () => {
+    const x = new Sim();
+    const [a, b] = [x.addPull({ author: "me", decision: "APPROVED" }), x.addPull({ author: "me", decision: "APPROVED" })];
+    x.read();
+    const { id } = await add(x, { after: [a], gates: [b] });
+    expect([a, b, `task:${id}`].flatMap(x.where.bind(x))).toEqual(["todo", "wait", "later"]);
+    merge(x, a);
+    x.read();
+    expect([b, `task:${id}`].flatMap(x.where.bind(x))).toEqual(["wait", "todo"]);
+    await x.press(`tasks/${id}`, { state: "done" });
+    expect(x.why(b).verb).toBe("Merge");
+  });
+  test("when the pull request is closed without a merge, the to-do comes back with a question", async () => {
+    const x = new Sim();
+    const k = x.addPull({ author: "me" });
+    x.read();
+    const { id } = await add(x, { after: [k] });
+    Object.assign(x.pr(k), { state: "CLOSED", updated: now() });
+    x.read();
+    expect(x.where(`task:${id}`)).toEqual(["todo"]);
+    expect(x.why(`task:${id}`).why).toContain("closed without a merge, so check if this is still needed");
+  });
+  test("one pull request can't come both before and after, and an unknown one is read first", async () => {
+    const x = new Sim();
+    const k = x.addPull({ author: "me" });
+    x.read();
+    expect(await x.mcp("lines_todo", { title: "Do both", who: "You", why: "?", gates: [k], after: [k] }, true)).toContain(
+      "can't be in both",
+    );
+    expect(await x.mcp("lines_todo", { title: "Do it", who: "You", why: "?", after: ["web#999"] }, true)).toContain("isn't in Lines");
+    const { id } = await add(x, { gates: [k] });
+    expect(await x.mcp("lines_update_todo", { id, after: [k] }, true)).toContain("can't be in both");
+    await x.mcp("lines_update_todo", { id, after: [k], gates: [] });
+    expect(x.where(`task:${id}`)).toEqual(["later"]);
+    // An agent can also say that it doesn't wait for anything.
+    await x.mcp("lines_update_todo", { id, after: [] });
+    expect(x.where(`task:${id}`)).toEqual(["todo"]);
+  });
+  test("a to-do about the same work without an order is shown too, and the agent is asked about it", async () => {
+    const x = new Sim();
+    x.addIssue("web#1");
+    x.read();
+    const run = (await x.hand("work", "web#1")).id;
+    await x.tick();
+    const { id } = await add(x, { run });
+    const k = x.addPull({ author: "me", branch: `lines/${run}`, closes: ["web#1"] });
+    x.read();
+    expect(hand(x, k)).toEqual({ before: [], after: [], also: [id] });
+    const said = await x.mcp("lines_report", { run, summary: "Opened the pull request.", pr: k });
+    expect(said).toContain(id);
+    await x.mcp("lines_update_todo", { id, after: [k] });
+    expect(await x.mcp("lines_report", { run, summary: "Opened the pull request.", pr: k })).not.toContain(id);
+  });
+});
+
+describe("pull requests that go in one after the other", () => {
+  const ready = { author: "me", decision: "APPROVED" };
+  const say = (x: Sim, order: string[], o: object = {}) =>
+    x.mcp("lines_merge_order", { order, why: "both change the same four files", ...o });
+  const merge = (x: Sim, k: string) => Object.assign(x.pr(k), { state: "MERGED", decision: undefined, merged: now(), updated: now() });
+  const steps = (x: Sim, k: string) => {
+    const m = x.s.model();
+    return m.steps(m.pull(k) as never);
+  };
+  /** An agent that has opened a pull request, reported and watches it now. */
+  const watched = async (x: Sim, i: string) => {
+    x.addIssue(i);
+    x.read();
+    const { id } = await x.hand("work", i);
+    await x.tick();
+    const k = x.addPull({ ...ready, branch: `lines/${id}`, closes: [i] });
+    x.read();
+    x.report(id);
+    await x.tick();
+    return { id, k };
+  };
+
+  test("the second waits for the first, which names it, and its agent brings it up to date after", async () => {
+    const x = new Sim();
+    const a = await watched(x, "web#1");
+    const b = await watched(x, "web#2");
+    expect([x.where(a.k), x.where(b.k)]).toEqual([["todo"], ["todo"]]);
+    // Both agents say it. It's still one order.
+    await say(x, [a.k, b.k], { run: b.id });
+    await say(x, [a.k, b.k], { run: a.id });
+    expect(x.s.world().orders).toMatchObject([{ first: a.k, next: b.k, must: false, runs: [b.id, a.id] }]);
+    expect([x.where(a.k), x.where(b.k)]).toEqual([["todo"], ["wait"]]);
+    expect(x.why(b.k)).toMatchObject({
+      verb: "Don’t merge yet",
+      why: `${a.k.replace("#", " #")} should go first because both change the same four files`,
+    });
+    expect([steps(x, a.k).after, steps(x, b.k).before]).toEqual([[b.k], [a.k]]);
+    expect(await x.mcpData("lines_context", { key: b.k })).toMatchObject({ mergeOrder: { before: [{ key: a.k, must: false }] } });
+
+    merge(x, a.k);
+    x.pr(b.k).updated = now();
+    x.read();
+    // GitHub sees no conflict, but main isn't what it was, so nobody should merge this yet.
+    expect(x.where(b.k)).toEqual(["agents"]);
+    expect(x.why(b.k).why).toContain("still fits after");
+    await x.tick();
+    expect(x.thread(b.id).heard.at(-1)).toContain(`${a.k} was merged, and this one was meant to go in after it`);
+    x.fixes(b.id, b.k);
+    await x.tick();
+    expect(x.where(b.k)).toEqual(["todo"]);
+    const heard = x.thread(b.id).heard.length;
+    await x.tick(30);
+    expect(x.thread(b.id).heard).toHaveLength(heard);
+  });
+  test("an agent that has nothing to change after the first merge isn't told twice", async () => {
+    const x = new Sim();
+    const a = x.addPull(ready);
+    x.read();
+    const b = await watched(x, "web#2");
+    await say(x, [a, b.k]);
+    merge(x, a);
+    await x.tick();
+    const heard = x.thread(b.id).heard.length;
+    x.report(b.id);
+    for (let i = 0; i < 3; i++) await x.tick(10);
+    expect(x.thread(b.id).heard).toHaveLength(heard);
+    expect(x.why(b.k)).toMatchObject({ verb: "Merge", why: "approved, checks pass" });
+  });
+  test("a suggestion doesn't hold anything up while the first isn't ready, but a must does", async () => {
+    const x = new Sim();
+    const a = x.addPull({ author: "me", decision: "REVIEW_REQUIRED", requested: ["anna"] });
+    const b = x.addPull(ready);
+    x.read();
+    await say(x, [a, b]);
+    expect(x.why(b)).toMatchObject({ verb: "Merge", why: expect.stringContaining("would better go first, but isn’t ready") });
+    await say(x, [a, b], { rule: "must", why: "the second reads its new table" });
+    expect(x.why(b)).toMatchObject({ verb: "Don’t merge yet", why: expect.stringContaining("has to be merged first because the second") });
+    x.end(a, "CLOSED");
+    x.read();
+    expect(x.why(b)).toMatchObject({ verb: "Merge", why: expect.stringContaining("had to come first, but was closed") });
+  });
+  test("one agent's must isn't weakened by another that only suggests it", async () => {
+    const x = new Sim();
+    const [a, b] = [x.addPull(ready), x.addPull(ready)];
+    x.read();
+    const one = (await x.hand("look-after", a)).id;
+    const two = (await x.hand("look-after", b)).id;
+    await say(x, [a, b], { run: one, rule: "must", why: "it has the table" });
+    await say(x, [a, b], { run: two });
+    expect(x.s.world().orders).toMatchObject([{ must: true, why: "it has the table", runs: [one, two] }]);
+  });
+  test("merges and things to do by hand are one line, from both ends", async () => {
+    const x = new Sim();
+    const [a, b, c] = [x.addPull(ready), x.addPull(ready), x.addPull(ready)];
+    x.read();
+    await say(x, [a, b]);
+    const { id } = await x.mcpData<{ id: string }>("lines_todo", {
+      title: "Turn on the switch",
+      who: "You",
+      why: "?",
+      after: [b],
+      gates: [c],
+    });
+    const t = `task:${id}`;
+    expect(steps(x, a)).toEqual({ before: [], after: [b, t, c], next: [b] });
+    expect(steps(x, b)).toEqual({ before: [a], after: [t, c], next: [t] });
+    expect(steps(x, c)).toEqual({ before: [a, b, t], after: [], next: [] });
+    // What can be done right after this merge comes before what needs another one first.
+    const own = await x.mcpData<{ id: string }>("lines_todo", { title: "Tell the others", who: "You", why: "?", after: [a] });
+    expect(steps(x, a)).toMatchObject({ after: [`task:${own.id}`, b, t, c], next: [`task:${own.id}`, b] });
+    expect([a, b, t, c].flatMap(x.where.bind(x))).toEqual(["todo", "wait", "later", "wait"]);
+    // Neither an order nor a to-do can turn the line into a circle.
+    expect(await x.mcp("lines_merge_order", { order: [c, a], why: "of this" }, true)).toContain("other steps in between");
+    const round = { title: "Do it", who: "You", why: "?", after: [c], gates: [a] };
+    expect(await x.mcp("lines_todo", round, true)).toContain("goes before");
+    merge(x, a);
+    x.read();
+    expect(x.where(b)).toEqual(["todo"]);
+    merge(x, b);
+    x.read();
+    expect([t, c].flatMap(x.where.bind(x))).toEqual(["todo", "wait"]);
+  });
+  test("agents that disagree are told, and can take it back", async () => {
+    const x = new Sim();
+    const [a, b] = [x.addPull(ready), x.addPull(ready)];
+    x.addIssue("web#1");
+    x.read();
+    await say(x, [a, b]);
+    const other = { order: [b, a], why: "it is smaller" };
+    expect(await x.mcp("lines_merge_order", other, true)).toContain("because both change the same four files");
+    await say(x, [a, b], { rule: "none" });
+    await x.mcp("lines_merge_order", other);
+    expect([x.where(a), x.where(b)]).toEqual([["wait"], ["todo"]]);
+    expect(await x.mcp("lines_merge_order", { order: ["web#1", a], why: "it is" }, true)).toContain("isn't a pull request");
+    merge(x, a);
+    x.read();
+    expect(await x.mcp("lines_merge_order", { order: [b, a], why: "it is" }, true)).toContain("isn't open any more");
+  });
+  test("orders that contradict each other hold nothing up", () => {
+    const x = new Sim();
+    const [a, b] = [x.addPull(ready), x.addPull(ready)];
+    x.read();
+    x.s.putOrder(a, b, "of this", true, null);
+    x.s.putOrder(b, a, "of that", true, null);
+    expect([x.where(a), x.where(b)]).toEqual([["todo"], ["todo"]]);
+    expect([steps(x, a), steps(x, b)]).toBeArrayOfSize(2);
+  });
+  test("the user can ignore it, and then it stays ignored", async () => {
+    const x = new Sim();
+    const [a, b] = [x.addPull(ready), x.addPull(ready)];
+    x.read();
+    await say(x, [a, b]);
+    const id = x.s.world().orders?.[0]?.id;
+    await x.press(`orders/${id}`, { ignored: true });
+    expect([x.where(a), x.where(b)]).toEqual([["todo"], ["todo"]]);
+    expect(await say(x, [a, b])).toContain("decided not to follow");
+    expect(x.where(b)).toEqual(["todo"]);
+    await x.press(`orders/${id}`, { ignored: false });
+    expect(x.where(b)).toEqual(["wait"]);
+  });
+  test("a report that only writes about an order is asked for it", async () => {
+    const x = new Sim();
+    const b = x.addPull(ready);
+    const a = await watched(x, "web#1");
+    const summary = `Ready. Merge it before ${b}, which conflicts with it.`;
+    expect(await x.mcp("lines_report", { run: a.id, summary })).toContain(`It mentions ${b}`);
+    await say(x, [a.k, b], { run: a.id });
+    expect(await x.mcp("lines_report", { run: a.id, summary })).not.toContain("It mentions");
+  });
+});
+
+describe("what others are on", () => {
+  test("an issue of somebody else isn't there to be started", async () => {
+    const x = new Sim();
+    x.addIssue("web#1", { assignees: ["anna"] });
+    x.addIssue("web#2", { assignees: ["anna", "me"] });
+    x.addIssue("web#3", { assignees: ["anna"], blockedBy: ["web#1"] });
+    x.read();
+    const m = x.s.model();
+    const state = (k: string) => m.state(m.issue(k) as never);
+    expect(["web#1", "web#2", "web#3"].map(state)).toEqual(["taken", "ready", "blocked"]);
+    expect(x.where("web#1")).toEqual([]);
+    expect(await x.mcpData("lines_context", { key: "web#1" })).toMatchObject({ state: "taken", assignedTo: ["anna"] });
+    // Taking it over is possible, and the agent knows whose it was.
+    expect(m.commands("web#1")).toEqual(["work"]);
+    expect(m.brief("work", "web#1")).toContain("assigned to anna");
+    expect(m.brief("work", "web#2")).not.toContain("anna");
+  });
+  test("a pull request that nobody was asked to review is on the page until the user has read it", async () => {
+    const x = new Sim();
+    const k = x.addPull({ author: "anna", decision: "REVIEW_REQUIRED" });
+    const busy = x.addPull({ author: "anna", conflicts: true });
+    x.read();
+    expect([x.where(k), x.where(busy)]).toEqual([["unasked"], ["elsewhere"]]);
+    const total = x.s.model().widget().total;
+    x.pr(k).reviews = [review("me", "COMMENTED", x.pr(k).head as string)];
+    x.read();
+    expect(x.where(k)).toEqual(["elsewhere"]);
+    x.push(k);
+    x.pr(k).committed = new Date(Date.now() + 1000).toISOString();
+    x.read();
+    expect(x.where(k)).toEqual(["unasked"]);
+    expect(x.why(k).why).toContain("new commits since your review");
+    // Seeing it isn't a duty.
+    expect(x.s.model().widget().total).toBe(total);
+    x.pr(k).requested = ["me"];
+    x.read();
+    expect(x.where(k)).toEqual(["todo"]);
+  });
+});
+
 /** Small and repeatable: a failure names its seed. */
 function random(seed: number) {
   let a = seed;
@@ -2181,9 +2508,14 @@ function check(x: Sim) {
     .flat()
     .map((d) => d.key);
   expect(keys.filter((k, i) => keys.indexOf(k) !== i)).toEqual([]);
+  // An order leaves something to merge first: whatever waits only for merges has one before it that doesn't.
+  for (const p of m.pulls) {
+    const top = m.steps(p).before.filter((k) => m.pull(k))[0];
+    if (p.state === "open" && m.held(p).length) expect([p.key, !!top && !m.held(m.pull(top) as never).length]).toEqual([p.key, true]);
+  }
   for (const p of m.pulls) if (p.state === "open" && p.author === "me") expect([p.key, x.where(p.key).length]).toEqual([p.key, 1]);
-  for (const p of m.pulls)
-    if (p.state === "open" && p.author !== "me" && p.requested.includes("me")) expect([p.key, x.where(p.key).length]).toEqual([p.key, 1]);
+  // Also those that nobody asked the user about. They are easy to lose sight of.
+  for (const p of m.pulls) if (p.state === "open" && p.author !== "me") expect([p.key, x.where(p.key).length]).toEqual([p.key, 1]);
   // Nothing is said to be with an agent when there is none.
   for (const d of b.agents) expect([d.key, d.key.startsWith("run:") || m.agentsOn(d.key).length > 0]).toEqual([d.key, true]);
   const active = x.s.activeRuns();
@@ -2365,6 +2697,24 @@ async function live(seed: number, steps: number) {
     naydra: () => {
       x.online = !x.online || r.chance(0.5);
       x.restart();
+    },
+    putsInOrder: async () => {
+      const [a, b] = [r.of(open()), r.of(open())];
+      // Some of these are refused, because they go in a circle.
+      if (a && b && a !== b) {
+        const args = { order: [a, b], why: "of a conflict", rule: r.of(["better", "must", "none"]) };
+        await x.call("POST", "/mcp", {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "lines_merge_order", arguments: args },
+        });
+      }
+    },
+    approved: () => {
+      const k = r.of(open("me"));
+      if (k)
+        Object.assign(x.pr(k), { decision: "APPROVED", reviews: [], threads: [], checks: "SUCCESS", conflicts: false, updated: now() });
     },
     vanish: () => {
       const t = r.of([...x.threads.values()]);

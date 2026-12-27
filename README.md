@@ -53,8 +53,11 @@ An agent ends its turn when its work is posted. From then on Lines watches the p
 | Things need you   | an agent's question first, then what to merge, review, ask for, fix or decide, and issues an agent gave back |
 | With your agents  | what an agent works on, starts soon or will take care of. A pull request comes back when its turn ends       |
 | Assigned to you   | your open issues without a pull request or an agent, and why                                                 |
+| Nobody was asked  | pull requests by others without a reviewer, until you have read their newest commit                          |
 | Ready to hand off | issues of a plan that nobody has and nothing blocks                                                          |
+| After a merge     | to-dos that can't be done before something is merged. They come up by themselves                             |
 | You're waiting on | other people                                                                                                 |
+| By the others     | every other open pull request, folded away. Somebody else has the ball there                                 |
 
 - **Handing over an issue** assigns it to you on GitHub once the agent has really started. Whoever was assigned before stays. If you cancel, or the agent fails, it stays yours, and "Things need you" asks if it still is: send another agent, unassign yourself on GitHub, or say "I'm on it". That moves it to "Assigned to you", and Lines asks again after a week without a pull request.
 - **When an agent has made the changes a reviewer asked for**, Lines asks that reviewer to look again, once for each of their reviews. It waits for checks and CodeRabbit, up to 20 minutes, and asks nobody while checks fail. Agents push with your account, so the agent reports the full SHA it pushed. Dispatcher version 4 reads the PR head before delivering the round and checks the head and latest review again before sending a request. Missing evidence, changes to the PR while the request waits, or a request that failed or may have failed leave "Ask again" on your list when the PR is ready for another review.
@@ -63,12 +66,46 @@ An agent ends its turn when its work is posted. From then on Lines watches the p
 - An agent can ask or report before Naydra has registered its thread. Lines keeps the question or report when the thread arrives. Until then an answer, or the news for its next round, waits in the queue.
 - An agent that is cancelled, or whose issue or pull request is closed, while Naydra starts it is told to stop.
 - Cancelling a run keeps its question history and drops answers that Naydra hasn't picked up yet.
-- A to-do can hold up an issue or a pull request. A pull request that could otherwise be merged shows what it waits on until all those to-dos are done.
+- **An issue assigned to somebody else is theirs.** Lines takes it that they have started: it says who is on it, shows their face on the plan's map and doesn't offer it as something to start. "Take it over" asks first, and tells the agent whose it was. When you are assigned too, it's yours.
 - An open roadmap issue still holds up any issue that GitHub says is blocked by it. The roadmap stays out of the plan's issue count.
 - **Threads in T3 Code are settled** when their pull request is merged or closed, or, without one, when their issue is closed. A thread that is busy is left alone until it's free, and a new message brings it back. This needs T3 Code 0.1.18 on Naydra. Until then the threads wait in line.
 - What waited while Naydra was off and has become pointless isn't sent any more.
 - CodeRabbit commands go out one at a time and wait for its rate limit to lift. If a pull request closes or merges while its command is waiting, Lines drops that command and says why.
 - **What isn't over never drops out of sight**, however much has happened since: active runs, open to-dos, questions without an answer, and the runs and notes about anything still open. Only what is over is limited: the page gets the newest 100 runs, 500 to-dos, 200 questions and 300 notes. The rest stays in the database.
+
+## By hand, before and after a merge
+
+Much of what agents leave for you belongs to a merge, and it's easy to forget once the pull request is gone. So a to-do says on which side of it it stands, and Lines shows the two together (`order()` and `byHand()` in `src/shared/logic.ts`):
+
+|                          | On the pull request                                | On the to-do                                                                  |
+| ------------------------ | -------------------------------------------------- | ----------------------------------------------------------------------------- |
+| **Before** (`gates`)     | "Don't merge yet", and what has to be done first   | is on your list and says what you can merge then                              |
+| **After** (`after`)      | "Merge", and what is left to do by hand after that | waits under "By hand, after a merge" and names the pull request               |
+| Merged                   | shows what is left, with "Done" next to it         | goes to the top of your list for three days, and an open page tells you       |
+| Merged without the first | says so                                            | the same                                                                      |
+| Closed without a merge   | asks if the to-do is still needed                  | comes back to your list with that question                                    |
+| No order given           | "Also by hand", if it's about the same work        | an ordinary to-do. When the agent reports, Lines asks it to say if it matters |
+
+- One to-do can stand between two merges: after the first, before the second.
+- Lines knows when something is merged, not when it's deployed. The to-do's text says if you have to wait for that.
+- It never writes to GitHub, so it can't stop a merge there. It only tells you.
+- When an agent sets no `after`, Lines looks for it in the to-do's title, reason and first lines, such as "After backend#316 is deployed: …" (`afterIn()` in `derive.ts`). An empty list from the agent means that it waits for nothing.
+
+## Which pull request goes first
+
+Two pull requests can both be approved and free of conflicts with `main`, and still not fit together. GitHub shows two green buttons, and only the agents know better. They tell Lines with `lines_merge_order`: the pull requests from first to last, why, and one of two rules.
+
+|              | While the first can be merged            | While it isn't ready                                    |
+| ------------ | ---------------------------------------- | ------------------------------------------------------- |
+| **`better`** | the second waits, and says for which one | the second can be merged, and says what would be better |
+| **`must`**   | the same                                 | the second waits, however long it takes                 |
+
+- To-dos and pull requests are one line: merge this, then do that by hand, then merge the next (`steps()` in `logic.ts`). The row shows what comes right after, the panel all of it.
+- After the first merge, the agent that watches the second is woken to merge `main` and check that both still fit, even if GitHub sees no conflict: two migrations with the same number are none. Until it's done, the second isn't on your list. Without an agent it is, with a word of caution.
+- "Ignore" in the panel switches an order off, and no agent can switch it on again. "Follow it" does.
+- An order that would go in a circle, with to-dos in between or not, is refused, and the agent hears what Lines knows already. It can take an order back with the rule `none`.
+- When a report only writes about an order, Lines answers with a request to set it.
+- It's about pull requests only. For issues there is "blocked by" on GitHub.
 
 ## When something breaks on the way
 
