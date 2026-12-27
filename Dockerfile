@@ -14,6 +14,10 @@ RUN bun install --frozen-lockfile --production && mkdir /data && chown bun:bun /
 COPY config config
 COPY src/shared src/shared
 COPY src/server src/server
+# The one file of the dispatcher that the server uses, too.
+COPY src/dispatcher/outcome.ts src/dispatcher/outcome.ts
+# Fails here, not in production, when the server imports something that isn't copied above.
+RUN bun build src/server/index.ts --target=bun --outdir=/tmp/imports > /dev/null && rm -r /tmp/imports
 COPY --from=build /app/dist dist
 USER bun
 VOLUME /data
