@@ -26,6 +26,7 @@ interface Track {
 let born: number | undefined;
 const REST = "*";
 const ACT: Record<string, string> = {
+  decide: "--decide",
   merge: "--merge",
   review: "--review",
   fix: "--fix",
@@ -91,10 +92,10 @@ function build(m: Model, W: number, H: number): Track[] {
       trains: m.pulls
         .filter((q) => (p.id === REST ? !roads.has(q.plan) : q.plan === p.id) && q.state === "open" && q.author !== DEPENDABOT)
         // Parked work would only be noise here.
-        .filter((q) => m.need(q)?.act !== "stop")
+        .filter((q) => m.status(q)?.act !== "stop")
         .map((q, k) => ({
           key: q.key,
-          act: m.need(q)?.act ?? "stop",
+          act: m.status(q)?.act ?? "stop",
           s: len * ((0.42 + k * 0.137 + i * 0.09) % 1),
           v: 24 + ((i * 7 + k * 11) % 15),
         })),
@@ -380,7 +381,7 @@ export function Network() {
             <small>
               {((q) =>
                 q
-                  ? m.need(q)?.verb
+                  ? m.status(q)?.verb
                   : (
                       {
                         ready: "Can start",

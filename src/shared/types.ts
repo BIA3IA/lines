@@ -177,6 +177,10 @@ export interface MergeOrder {
   runs: string[];
   /** The user doesn't want to follow it. */
   ignored?: boolean;
+  /** The agents took back an order that the user ignores. Kept, so that it's still ignored if one of them says it again. */
+  withdrawn?: boolean;
+  /** The first is merged, and the agent on the next one has checked that it still fits. */
+  checked?: string;
   created: string;
   updated: string;
 }

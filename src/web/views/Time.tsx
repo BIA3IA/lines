@@ -127,7 +127,7 @@ export function Time() {
                   </div>
                   <div className="open">
                     {l.open.map((p) => {
-                      const n = m.need(p);
+                      const n = m.status(p);
                       return (
                         n && (
                           <button

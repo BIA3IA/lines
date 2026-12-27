@@ -223,9 +223,10 @@ function RabbitCard({ p }: { p: Pull }) {
 /** Another pull request that goes before or after this one, and why. */
 function Neighbour({ k, p }: { k: Key; p: Pull }) {
   const m = useModel();
-  const n = m.need(m.pull(k) as Pull);
+  const n = m.status(m.pull(k) as Pull);
   const o = m.between(k, p.key);
-  const stage = n?.act === "merge" ? "ready to merge" : n && n.act !== "wait" ? `not ready yet (${n.verb.toLowerCase()})` : "";
+  const stage =
+    n?.act === "merge" ? "ready to merge" : n && !["wait", "decide"].includes(n.act) ? `not ready yet (${n.verb.toLowerCase()})` : "";
   return (
     <div>
       <Go k={k}>
@@ -307,6 +308,13 @@ function Around({ p }: { p: Pull }) {
       : "This would be the better order, but it isn’t worth waiting for.";
   return (
     <>
+      {open &&
+        group(
+          "Goes in a circle",
+          "Each of these is meant to come before the other, so nothing waits. Ignore one, or merge them the way you think.",
+          m.circle(p),
+          true,
+        )}
       {open
         ? group(you ? "Before you merge" : "Before it’s merged", first, before, strict || held.length > 0)
         : p.merged &&
@@ -401,7 +409,7 @@ function PlanBody({ id }: { id: string }) {
       {open.length > 0 && (
         <Block title="Open pull requests">
           {open.map((x) => (
-            <Mini key={x.key} k={x.key} act={m.need(x)?.act} />
+            <Mini key={x.key} k={x.key} act={m.status(x)?.act} />
           ))}
         </Block>
       )}
@@ -579,9 +587,8 @@ function TaskBody({ t }: { t: Task }) {
 }
 function PullBody({ p }: { p: Pull }) {
   const m = useModel();
-  const n = m.need(p);
+  const n = m.status(p);
   const { before, after, next } = m.steps(p);
-  const busy = m.busyBefore(p);
   const hands = next.filter((k) => m.task(k)).length;
   const left = [
     hands > 0 && `${plural(hands, "thing")} to do by hand`,
@@ -613,11 +620,7 @@ function PullBody({ p }: { p: Pull }) {
       </Kind>
       <h2>{p.title}</h2>
       {agent && <AgentTag r={agent} />}
-      {busy ? (
-        <Banner act="wait" title="Don’t merge yet">
-          {busy.on} {busy.why}
-        </Banner>
-      ) : n ? (
+      {n ? (
         <Banner act={n.act} title={n.verb}>
           {others.length && !n.by.includes(m.w.me) ? `${others.join(", ")}: ` : ""}
           {n.why}

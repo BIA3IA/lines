@@ -3,7 +3,8 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
 import { COMMIT_SHA, keyUrl, listed, type Model, pullIn } from "../shared/logic";
-import type { Key, Pull, Run } from "../shared/types";
+import type { Key, Pull, Run, Task } from "../shared/types";
+import { afterIn } from "./derive";
 import { checkPlan, PlanInput, setUpPlan } from "./plans";
 import { Conflict, NotFound, type Store } from "./store";
 
@@ -33,7 +34,7 @@ function context(m: Model, k: Key) {
   if (!i) throw new NotFound(`${k} isn't in Lines. It may be old, closed long ago, or in a repo that Lines skips.`);
   const plan = m.plans.get(i.plan);
   const short = (x: Key) => ({ key: x, title: m.title(x), open: m.isOpen(x) });
-  const need = i.type === "pull" ? m.need(i) : null;
+  const need = i.type === "pull" ? m.status(i) : null;
   return {
     key: k,
     url: keyUrl(k),
@@ -91,7 +92,8 @@ function mergeOrder(m: Model, p: Pull) {
 
 /** The other open pull requests that a report puts in an order with its own, although Lines knows nothing about one. */
 function unsaid(m: Model, pr: Key, summary: string): Key[] {
-  if (!m.isOpen(pr)) return [];
+  // One that has just been opened may not be in Lines yet. That's when a report about it is most likely.
+  if (m.byKey.has(pr) && !m.isOpen(pr)) return [];
   const own = pr.split("#")[0];
   const found = new Set<Key>();
   for (const line of summary.split(/\n|(?<=[.!?])\s/)) {
@@ -145,13 +147,18 @@ function build(store: Store, { poke, look }: Hooks): McpServer {
     for (let n = 0; n < 2 && keys.some((k) => k && !store.model().byKey.has(k)); n++) await poke();
     for (const k of keys) known(k);
   };
-  const oneOrder = (gates: string[], after: string[]) => {
-    const both = gates.find((k) => after.includes(k));
+  /** Also counts what Lines reads in the text, because that holds things up in the same way. */
+  const oneOrder = (t: Pick<Task, "title" | "why" | "detail" | "gates" | "after">, id?: string) => {
+    const both = t.gates.find((k) => t.after?.includes(k));
     if (both) throw new Conflict(`${both} can't be in both: "gates" is merged after this to-do, "after" before it.`);
     const m = store.model();
-    for (const g of gates)
+    const after = t.after ?? afterIn(t, (k) => m.byKey.has(k));
+    for (const g of t.gates)
       for (const a of after)
-        if (m.leads(g, a)) throw new Conflict(`${g} goes before ${a} already, so this can't come after ${a} and before ${g}.`);
+        if (m.leads(g, a, id && `task:${id}`))
+          throw new Conflict(
+            `${g} goes before ${a} already, so this can't come after ${a} and before ${g}.${t.after ? "" : ` The text says that it comes after ${a}. If that isn't meant, set "after" yourself, to an empty list if it waits for nothing.`}`,
+          );
   };
   const alive = (r: Run) => {
     if (r.state === "cancelled") throw new Conflict("The user cancelled this run. Stop working on it.");
@@ -225,7 +232,7 @@ function build(store: Store, { poke, look }: Hooks): McpServer {
     safe(async (a: NewTodo) => {
       const r = theRun(a.run);
       await met(a.on, ...a.gates, ...(a.after ?? []));
-      oneOrder(a.gates, a.after ?? []);
+      oneOrder(a);
       const from = a.on ?? r?.on ?? null;
       const m = store.model();
       const twin = m.w.tasks.find((t) => t.state !== "done" && t.from === from && t.title.toLowerCase() === a.title.toLowerCase());
@@ -269,11 +276,12 @@ function build(store: Store, { poke, look }: Hooks): McpServer {
         state: z.enum(["todo", "asked", "done"]).optional(),
       },
     },
-    safe(async ({ id, ...p }: { id: string; gates?: string[]; after?: string[] }) => {
+    safe(async ({ id, ...p }: { id: string } & Partial<Pick<Task, "title" | "why" | "detail" | "gates" | "after" | "state">>) => {
       await met(...(p.gates ?? []), ...(p.after ?? []));
-      const old = store.getTask(id);
-      oneOrder(p.gates ?? old.gates, p.after ?? old.after ?? []);
-      store.updateTask(id, Object.fromEntries(Object.entries(p).filter(([, v]) => v !== undefined)));
+      const set = Object.fromEntries(Object.entries(p).filter(([, v]) => v !== undefined));
+      // Marking it as done is always possible, whatever its order looks like.
+      if (["title", "why", "detail", "gates", "after"].some((k) => k in set)) oneOrder({ ...store.getTask(id), ...set }, id);
+      store.updateTask(id, set);
       return "Updated";
     }),
   );
@@ -312,8 +320,8 @@ function build(store: Store, { poke, look }: Hooks): McpServer {
       if (wrong.length) throw new Conflict(`${wrong.join(", ")} isn't a pull request. The order of issues is "blocked by" on GitHub.`);
       const pairs = order.slice(1).map((k, n) => [order[n] as Key, k] as const);
       if (rule === "none") {
-        const old = pairs.flatMap(([a, b]) => m.between(a, b) ?? []);
-        for (const o of old) store.dropOrder(o.id);
+        const old = pairs.flatMap(([a, b]) => m.said(a, b));
+        store.dropOrders(old);
         return old.length ? "Taken back. Each can be merged when it's ready." : "There was no order between them.";
       }
       const over = order.filter((k) => !m.isOpen(k));
@@ -326,7 +334,7 @@ function build(store: Store, { poke, look }: Hooks): McpServer {
               `Lines has it the other way round: ${b} goes before ${a}${o ? ` because ${o.why}` : ", with other steps in between"}. If that is wrong, ${o ? 'take it back with rule "none" first' : "look at both with lines_context"}. If you aren't sure, ask the user.`,
             );
           }
-      const saved = pairs.map(([a, b]) => store.putOrder(a, b, why.trim().replace(/\.$/, ""), rule === "must", r?.id ?? null));
+      const saved = store.putOrders(pairs, why.trim().replace(/\.$/, ""), rule === "must", r?.id ?? null);
       const off = saved.filter((o) => o.ignored).map((o) => `${o.first} before ${o.next}`);
       if (off.length) return `Saved, but the user has decided not to follow this: ${off.join(", ")}. Leave it at that.`;
       return `The user sees that the order is ${listed(order)}.`;

@@ -421,38 +421,53 @@ export class Store {
   }
 
   /* Which pull request goes first */
-  orders = () => this.all<MergeOrder>("orders");
+  private allOrders = () => this.all<MergeOrder>("orders");
+  orders = () => this.allOrders().filter((o) => !o.withdrawn);
   /**
-   * An agent says that one goes before the other. The agents on both usually do. When one of them says that it has to, the
-   * other can't make it a suggestion by not knowing why.
+   * An agent says in which order pull requests go in, one pair after the other. All of it is saved or nothing. The agents on
+   * both usually say it. When one of them says that it has to be so, the other can't make it a suggestion by not knowing why.
    */
-  putOrder(first: Key, next: Key, why: string, must: boolean, run: string | null): MergeOrder {
-    const old = this.orders().find((o) => o.first === first && o.next === next);
-    const runs = [...new Set([...(old?.runs ?? []), ...(run ? [run] : [])])];
-    const known = old?.must && !must && old.runs.some((r) => r !== run);
-    const o: MergeOrder = {
-      id: id("m"),
-      created: now(),
-      ...old,
-      ...(known ? { why: old.why, must: true } : { why, must }),
-      first,
-      next,
-      runs,
-      updated: now(),
-    };
-    this.put("orders", o);
+  putOrders(pairs: (readonly [first: Key, next: Key])[], why: string, must: boolean, run: string | null): MergeOrder[] {
+    const all = this.allOrders();
+    const saved = pairs.map(([first, next]): MergeOrder => {
+      const old = all.find((o) => o.first === first && o.next === next);
+      const runs = old?.withdrawn ? [] : (old?.runs ?? []);
+      const known = old?.must && !must && runs.some((r) => r !== run);
+      return {
+        id: id("m"),
+        created: now(),
+        ...old,
+        ...(known ? { why: old.why, must: true } : { why, must }),
+        first,
+        next,
+        runs: [...new Set([...runs, ...(run ? [run] : [])])],
+        withdrawn: undefined,
+        updated: now(),
+      };
+    });
+    this.db.transaction(() => {
+      for (const o of saved) this.put("orders", o);
+    })();
     this.changed();
-    return o;
+    return saved;
   }
   /** The user goes their own way, or follows it again. */
   ignoreOrder(i: string, ignored: boolean): MergeOrder {
-    const o = { ...this.one<MergeOrder>("orders", i), ignored, updated: now() };
+    const old = this.one<MergeOrder>("orders", i);
+    if (!ignored && this.model().leads(old.next, old.first))
+      throw new Conflict(`${old.next} is meant to go before ${old.first} now, so both can’t count. Ignore that order first.`);
+    const o = { ...old, ignored, updated: now() };
     this.put("orders", o);
     this.changed();
     return o;
   }
-  dropOrder(i: string) {
-    this.db.query("DELETE FROM orders WHERE id=?").run(i);
+  /** An agent takes orders back. What the user said about them stays. */
+  dropOrders(list: MergeOrder[]) {
+    this.db.transaction(() => {
+      for (const o of list)
+        if (o.ignored) this.put("orders", { ...o, withdrawn: true, updated: now() } as MergeOrder);
+        else this.db.query("DELETE FROM orders WHERE id=?").run(o.id);
+    })();
     this.changed();
   }
 
@@ -716,6 +731,11 @@ export class Store {
     const r = this.getRun(i);
     const on = !!r.follow && !p.failed && !p.finished;
     const ended = now();
+    // It was woken because these went in first, and now it's done with that. Not if it reports before it has the message.
+    const landed = p.failed || this.outbox().some((x) => x.run === i && x.type === "wake") ? [] : (r.follow?.landed ?? []);
+    if (landed.length)
+      for (const o of this.orders())
+        if (o.next === r.pr && landed.includes(o.first) && !o.checked) this.put("orders", { ...o, checked: ended } as MergeOrder);
     const done = this.updateRun(i, {
       state: p.failed ? "failed" : on ? "watching" : "reported",
       summary: p.summary,
@@ -749,6 +769,14 @@ export class Store {
         reviewRound: undefined,
         ...(started ? { state: "working" as const } : { state: "queued" as const, brief: text }),
       });
+    })();
+  }
+  /** Nobody has begun to send this round, and one of its reasons is gone. If there are others, they make a new one. */
+  unwake(x: Outgoing) {
+    const r = this.getRun(x.run);
+    this.db.transaction(() => {
+      this.sent(x.id);
+      if (x.was && r.follow) this.updateRun(r.id, { state: "watching", follow: { ...x.was, nudge: r.follow.nudge ?? x.was.nudge } });
     })();
   }
   /** The agent was busy with something else, or it didn't work and is worth another try. */

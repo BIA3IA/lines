@@ -141,6 +141,9 @@ export class Model {
   private mentions = new Map<Key, Key[]>();
   private ordersTo = new Map<Key, MergeOrder[]>();
   private ordersFrom = new Map<Key, MergeOrder[]>();
+  private linkCache: Map<Key, Key[]> | null = null;
+  private loopCache = new Map<string, boolean>();
+  private ripeCache = new Map<Key, boolean>();
   private depthCache: Map<Key, number> | null = null;
   private lineCache = new Map<string, Stop[]>();
   private needCache = new Map<Key, Need | null>();
@@ -203,6 +206,8 @@ export class Model {
   blockers = (i: Issue) => i.blockedBy.filter(this.isOpen);
   dependents = (k: Key) => (this.opens.get(k) ?? []).filter(this.isOpen);
 
+  /** A to-do by its title, everything else by its number. */
+  private name = (k: Key) => (this.task(k) ? `“${this.title(k)}”` : refText(k));
   title(k: Key): string | undefined {
     if (k.startsWith("plan:")) return this.plans.get(k.slice(5))?.name;
     if (k.startsWith("person:")) return k.slice(7);
@@ -364,6 +369,13 @@ export class Model {
       const by = p.reviews.filter((r) => r.state === "APPROVED" && this.w.team.includes(r.by));
       const how = by.length && by.every((r) => r.commit && r.commit !== p.head) ? "approved before the newest commits" : "approved";
       if (open) return A("fix", "Answer", `${how}, with ${plural(open, "open comment")}`);
+      const round = this.circle(p);
+      if (round.length)
+        return A(
+          "decide",
+          "Decide the order",
+          `with ${listed(round.map((k) => this.name(k)))} it goes in a circle, so nothing waits for it`,
+        );
       const gates = this.gatesOn(p.key);
       const held = this.held(p);
       if (gates.length || held.length)
@@ -386,17 +398,65 @@ export class Model {
     );
   }
 
+  /** What has to be over before what: orders, and to-dos with what comes before and after them. */
+  private get links(): Map<Key, Key[]> {
+    if (this.linkCache) return this.linkCache;
+    const l = new Map<Key, Key[]>();
+    // What is over holds nothing up any more, but it can still have something after it.
+    const add = (a: Key, b: Key) => {
+      if (b.startsWith("task:") || this.isOpen(b)) l.set(a, [...(l.get(a) ?? []), b]);
+    };
+    for (const t of this.w.tasks) {
+      if (t.state === "done") continue;
+      for (const k of t.after ?? []) add(k, `task:${t.id}`);
+      for (const k of t.gates) if (!t.after?.includes(k)) add(`task:${t.id}`, k);
+    }
+    for (const o of [...this.ordersFrom.values()].flat()) if (!o.ignored) add(o.first, o.next);
+    this.linkCache = l;
+    return l;
+  }
+  /** `a` has to be over before `b`, also with others in between, but not through `without`. */
+  leads(a: Key, b: Key, without?: Key): boolean {
+    const seen = new Set([a, without]);
+    const q = [a];
+    while (q.length)
+      for (const n of this.links.get(q.pop() as Key) ?? []) {
+        if (n === b) return true;
+        if (!seen.has(n)) {
+          seen.add(n);
+          q.push(n);
+        }
+      }
+    return false;
+  }
   /**
-   * Where a pull request stands among the others. `first` should be merged before it. `landed` just was, and nobody has
-   * pushed here since, so it may not fit any more. `dropped` was closed instead. Orders that contradict each other don't
-   * count, or everything would wait for everything.
+   * A link that is part of a circle, where everything would wait for everything. Lines refuses to save one, but GitHub can
+   * close it, for example when a pull request is opened again. Such links hold nothing up, and the user decides.
+   */
+  private loops(a: Key, b: Key): boolean {
+    const id = `${a}>${b}`;
+    const hit = this.loopCache.get(id);
+    if (hit !== undefined) return hit;
+    const is = !!this.links.get(a)?.includes(b) && this.leads(b, a);
+    this.loopCache.set(id, is);
+    return is;
+  }
+  /** What is next to a pull request in a circle. */
+  circle = (p: Pull): Key[] =>
+    uniq([
+      ...(this.links.get(p.key) ?? []).filter((k) => this.loops(p.key, k)),
+      ...[...this.links].filter(([k, l]) => l.includes(p.key) && this.loops(k, p.key)).map(([k]) => k),
+    ]);
+
+  /**
+   * Where a pull request stands among the others. `first` should be merged before it. `landed` was, and nobody has checked
+   * since that this one still fits: a newer commit doesn't say that. `dropped` was closed instead.
    */
   turn(p: Pull): { first: MergeOrder[]; landed: Pull[]; dropped: MergeOrder[] } {
     const l = (this.ordersTo.get(p.key) ?? []).filter((o) => !o.ignored);
-    const last = p.lastCommit ?? "";
     return {
-      first: l.filter((o) => this.isOpen(o.first) && !this.leads(p.key, o.first)),
-      landed: l.flatMap((o) => this.pull(o.first) ?? []).filter((x) => x.merged && x.merged > last),
+      first: l.filter((o) => this.isOpen(o.first) && !this.loops(o.first, p.key)),
+      landed: l.flatMap((o) => (o.checked ? [] : (this.pull(o.first) ?? []))).filter((x) => x.merged),
       dropped: l.filter((o) => this.pull(o.first)?.state === "closed"),
     };
   }
@@ -407,10 +467,14 @@ export class Model {
   held = (p: Pull) => this.turn(p).first.filter((o) => o.must || this.ripe(o.first));
   /** Can be merged now, or as soon as others that can be are. */
   private ripe(k: Key): boolean {
+    const hit = this.ripeCache.get(k);
+    if (hit !== undefined) return hit;
     const p = this.pull(k);
     const n = p && this.need(p);
-    if (!p || !n) return false;
-    return n.act === "merge" || (n.act === "wait" && !this.gatesOn(k).length && this.held(p).every((o) => this.ripe(o.first)));
+    const is =
+      !!p && (n?.act === "merge" || (n?.act === "wait" && !this.gatesOn(k).length && this.held(p).every((o) => this.ripe(o.first))));
+    this.ripeCache.set(k, is);
+    return is;
   }
   /** What to know about the order when a pull request can be merged anyway. */
   private aside(p: Pull): string {
@@ -418,9 +482,8 @@ export class Model {
     const refs = (l: Key[]) => listed(l.map(refText));
     if (first.length)
       return `${refs(first.map((o) => o.first))} would better go first, but ${first.length === 1 ? "isn’t" : "aren’t"} ready`;
-    // Once an agent has looked at it, or after some days, it's a merge like any other.
-    const told = new Set(this.w.runs.flatMap((r) => (r.pr === p.key && r.state === "watching" && r.follow?.landed) || []));
-    const news = landed.filter((x) => !told.has(x.key) && (this.now - +new Date(x.merged ?? "")) / HOUR < FRESH);
+    // After some days it's a merge like any other.
+    const news = landed.filter((x) => (this.now - +new Date(x.merged ?? "")) / HOUR < FRESH);
     if (news.length)
       return `${refs(news.map((x) => x.key))} went in ${age(
         news
@@ -439,27 +502,7 @@ export class Model {
     const p = this.pull(k);
     return p ? [...this.turn(p).first.map((o) => o.first), ...this.gatesOn(k).map((x) => `task:${x.id}`)] : [];
   }
-  private following(k: Key): Key[] {
-    const t = this.task(k);
-    if (t) return this.order(t).next.filter((x) => this.pull(x));
-    const tasks = this.w.tasks.filter((x) => x.state !== "done" && x.after?.includes(k)).map((x) => `task:${x.id}`);
-    const orders = (this.ordersFrom.get(k) ?? []).filter((o) => !o.ignored && this.isOpen(o.next));
-    return [...tasks, ...orders.map((o) => o.next)];
-  }
-  /** `a` has to be over before `b`, also with others in between. */
-  leads(a: Key, b: Key): boolean {
-    const seen = new Set([a]);
-    const q = [a];
-    while (q.length)
-      for (const n of this.following(q.pop() as Key)) {
-        if (n === b) return true;
-        if (!seen.has(n)) {
-          seen.add(n);
-          q.push(n);
-        }
-      }
-    return false;
-  }
+  private following = (k: Key): Key[] => (this.links.get(k) ?? []).filter((n) => (this.pull(n) || this.task(n)) && !this.loops(k, n));
   /**
    * Everything before and after a merge, in the order in which it can happen: what is done by hand, and other merges. What
    * can be done at the same time starts with the things to do by hand, because a merge is only half done without them.
@@ -470,7 +513,6 @@ export class Model {
       const far = new Map<Key, number>();
       const visit = (k: Key, path: Key[]) => {
         for (const n of to(k)) {
-          // On the way already: to-dos can be written so that they go in a circle.
           if (path.includes(n) || (far.get(n) ?? 0) >= path.length) continue;
           far.set(n, path.length);
           visit(n, [...path, n]);
@@ -487,9 +529,13 @@ export class Model {
     const after = sorted(on, 1);
     return { before: sorted(back, -1), after, next: after.filter((k) => on.get(k) === 1) };
   }
-  /** What was said about the order of two pull requests. */
-  between = (a: Key, b: Key) =>
-    (this.ordersFrom.get(a) ?? []).find((o) => o.next === b) ?? (this.ordersFrom.get(b) ?? []).find((o) => o.next === a);
+  /** Everything that was said about the order of two pull requests, in both directions. */
+  said = (a: Key, b: Key) => [
+    ...(this.ordersFrom.get(a) ?? []).filter((o) => o.next === b),
+    ...(this.ordersFrom.get(b) ?? []).filter((o) => o.next === a),
+  ];
+  /** The one that counts, or else one that the user ignores. */
+  between = (a: Key, b: Key) => this.said(a, b).find((o) => !o.ignored) ?? this.said(a, b)[0];
   /** Orders of open pull requests that the user doesn't want to follow. */
   ignored = (p: Pull) =>
     [...(this.ordersTo.get(p.key) ?? []), ...(this.ordersFrom.get(p.key) ?? [])].filter(
@@ -554,11 +600,15 @@ export class Model {
     );
     return read.length ? { on: read.join(", "), why: "has an answer to read" } : null;
   }
-  /** Ready to be merged, but an agent isn't done with it. Nobody should merge it under its hands. */
-  busyBefore = (p: Pull) => {
+  /**
+   * What to say about a pull request: its need, but not "Merge" while the agent on it isn't done. Nobody should merge it under
+   * its hands. The board, the panel and the agents have to say the same.
+   */
+  status(p: Pull): Need | null {
     const n = this.need(p);
-    return n?.act === "merge" && p.author === this.w.me ? this.handled(p, n) : null;
-  };
+    const h = n?.act === "merge" && p.author === this.w.me ? this.handled(p, n) : null;
+    return h ? { act: "wait", verb: "Don’t merge yet", why: `${h.on} ${h.why}`, by: [] } : n;
+  }
   /** What went in before this one, as planned, and its agent hasn't been told yet. */
   news = (p: Pull, f: Follow): Key[] =>
     f.as === "author"
@@ -740,24 +790,27 @@ export class Model {
 
   /**
    * Where a to-do stands between pull requests. `first` has to be merged before it, `done` is, and `dropped` was closed
-   * without that. `next` waits for the to-do, and `missed` was merged although it should have waited.
+   * without that. `next` waits for the to-do, and `missed` was merged although it should have waited. What goes in a `circle`
+   * is in none of the others.
    */
   order(t: Task) {
     const after = (t.after ?? []).filter((k) => this.byKey.has(k) || this.openRoots.has(k));
+    const key = `task:${t.id}`;
     const over = after.filter((k) => !this.isOpen(k));
     const dropped = over.filter((k) => this.pull(k)?.state === "closed");
     const gates = t.gates.filter((k) => !after.includes(k));
     return {
-      first: after.filter(this.isOpen),
+      first: after.filter((k) => this.isOpen(k) && !this.loops(k, key)),
       done: over.filter((k) => !dropped.includes(k)),
       dropped,
-      next: gates.filter(this.isOpen),
+      next: gates.filter((k) => this.isOpen(k) && !this.loops(key, k)),
+      circle: [...after.filter((k) => this.loops(k, key)), ...gates.filter((k) => this.loops(key, k))],
       missed: gates.filter((k) => this.pull(k)?.merged),
     };
   }
   /** The same in words, or nothing if the to-do stands alone. */
   when(t: Task): string {
-    const { first, done, dropped, missed } = this.order(t);
+    const { first, done, dropped, missed, circle } = this.order(t);
     const over = (l: Key[]) => (l.every((k) => this.pull(k)) ? "merged" : l.some((k) => this.pull(k)) ? "merged or closed" : "closed");
     const be = (l: Key[], one: string, more: string) => `${listed(l.map(refText))} ${l.length === 1 ? one : more}`;
     if (first.length) {
@@ -765,6 +818,7 @@ export class Model {
       const ready = p && this.need(p)?.act === "merge";
       return `${be(first, "has", "have")} to be ${over(first)} first${ready ? ", and that can happen now" : ""}`;
     }
+    if (circle.length) return `With ${listed(circle.map(refText))} the order goes in a circle, so decide what comes first`;
     if (missed.length) return `${be(missed, "was", "were")} merged without this`;
     if (dropped.length) return `${be(dropped, "was", "were")} closed without a merge, so check if this is still needed`;
     if (!done.length) return "";
@@ -872,6 +926,7 @@ export class Model {
           ask: "hasn’t asked anybody for a review since you looked at it",
           fix: `has to ${n.verb.toLowerCase()}: ${n.why}`,
           merge: `can merge it: ${n.why}`,
+          decide: `has to decide the order: ${n.why}`,
           review: "has to review it",
           wait: `can’t merge it yet: ${n.why}`,
           draft: `has it as a draft, ${n.why}`,
@@ -953,7 +1008,8 @@ export class Model {
       .sort((a, b) => b.weight - a.weight);
   }
 
-  gatesOn = (k: Key) => this.w.tasks.filter((t) => t.state !== "done" && t.gates.includes(k) && !t.after?.includes(k));
+  gatesOn = (k: Key) =>
+    this.w.tasks.filter((t) => t.state !== "done" && t.gates.includes(k) && !t.after?.includes(k) && !this.loops(`task:${t.id}`, k));
   tasksOn = (k: Key) => this.w.tasks.filter((t) => t.from === k || t.gates.includes(k) || t.after?.includes(k));
   runsOn = (k: Key) => this.w.runs.filter((r) => (r.on === k || r.pr === k) && r.kind !== "ask-review");
   /** Logins whose review request is on its way to GitHub. */

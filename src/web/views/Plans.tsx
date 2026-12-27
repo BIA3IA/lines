@@ -253,7 +253,7 @@ function PlanPage({ id }: { id: string }) {
           <div className="rows">
             <Flow>
               {open.map((p) => {
-                const n = m.need(p);
+                const n = m.status(p);
                 return (
                   n && (
                     <Row

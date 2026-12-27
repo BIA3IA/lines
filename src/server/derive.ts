@@ -19,13 +19,17 @@ export function shortTitle(t: string): string {
 
 const ONE = String.raw`(?:https://github\.com/PoliNetworkOrg/[\w.-]+/(?:pull|issues)/\d+|[\w.-]+#\d+)`;
 const SOME = String.raw`((?:(?:both|the|pull requests?|prs?)\s+){0,2}${ONE}(?:(?:\s*,\s*|\s*,?\s+and\s+)${ONE})*)`;
+/** "is not merged", "isn't merged", "never deployed": the opposite of what it waits for. */
+const NOT = String.raw`(?:not|never|no|cannot)\b|\w+n[’']t\b`;
+/** "don't wait until …", "not after …" */
+const FREE = String.raw`(?<!(?:\bnot|n[’']t|\bnever|\bno need to)\s+)`;
 /** "after backend#1 is merged and deployed", "once you merge backend#1". The names have to stand right there, or it's about something else. */
 const AFTER = [
   new RegExp(
-    String.raw`\b(?:after|once|when|wait (?:until|for))\s+${SOME}\s+(?:[\w’']+\s+){0,3}(?:merged|deployed|live|released|production)\b`,
+    String.raw`${FREE}\b(?:after|once|when|wait (?:until|for))\s+${SOME}\s+(?:(?!${NOT})[\w’']+\s+){0,3}(?:merged|deployed|live|released|production)\b`,
     "gi",
   ),
-  new RegExp(String.raw`\b(?:after|once|when)\s+(?:you\s+)?(?:merg|deploy|releas)\w*\s+${SOME}`, "gi"),
+  new RegExp(String.raw`${FREE}\b(?:after|once|when)\s+(?:you\s+)?(?:merg|deploy|releas)\w*\s+${SOME}`, "gi"),
 ];
 /**
  * What a to-do comes after, when only its text says so: "After backend#316 is deployed: …". Only the title, the reason and
@@ -33,8 +37,13 @@ const AFTER = [
  */
 export function afterIn(t: Pick<Task, "title" | "why" | "detail" | "gates">, known: (k: Key) => boolean): Key[] {
   const intro = t.detail.split(/^\s*(?:\d+[.)]|[-*+]|#|```)/m)[0] ?? "";
+  // `web#2`, **web#2** and [web#2](…) are the same as web#2. A link with other words is where it leads.
+  const text = [t.title, t.why, intro]
+    .join("\n")
+    .replace(/\[([^\]\n]*)\]\(([^)\s]*)\)/g, (_, label: string, url: string) => (/#\d/.test(label) ? label : url))
+    .replace(/[`*]/g, "");
   const out = new Set<Key>();
-  for (const said of AFTER.flatMap((r) => [...[t.title, t.why, intro].join("\n").matchAll(r)].map((m) => m[1] ?? "")))
+  for (const said of AFTER.flatMap((r) => [...text.matchAll(r)].map((m) => m[1] ?? "")))
     for (const m of said.matchAll(/([\w.-]+)(?:\/(?:pull|issues)\/|#)(\d+)/gi)) {
       const k = `${m[1]}#${m[2]}`;
       if (known(k) && !t.gates.includes(k)) out.add(k);

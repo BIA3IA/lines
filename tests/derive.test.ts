@@ -76,9 +76,16 @@ describe("what a to-do comes after, when only its text says so", () => {
     expect(after({ title: "Release 0.1.1 after polinet.cc#61 is live" })).toEqual(["polinet.cc#61"]);
     expect(after({ why: "Only when web#2 and admin#3 are merged" })).toEqual(["web#2", "admin#3"]);
     expect(after({ detail: "After merging backend#1, turn it on" })).toEqual(["backend#1"]);
+    expect(after({ detail: "After `web#2` is deployed: go" })).toEqual(["web#2"]);
+    expect(after({ detail: "After **[web#2](https://github.com/PoliNetworkOrg/web/pull/2)** is merged, go" })).toEqual(["web#2"]);
+    expect(after({ detail: "Once [the text](https://github.com/PoliNetworkOrg/web/pull/2) is live, go" })).toEqual(["web#2"]);
     expect(after({ detail: "Once you’re back, wait until PR web#2 is finally in production." })).toEqual(["web#2"]);
   });
   test("what doesn't mean it", () => {
+    expect(after({ detail: "Wait until web#2 is not deployed anywhere" })).toEqual([]);
+    expect(after({ detail: "When web#2 isn’t merged by Monday, ask again" })).toEqual([]);
+    expect(after({ detail: "Don't wait until web#2 is merged" })).toEqual([]);
+    expect(after({ detail: "Do it now, not after merging web#2" })).toEqual([]);
     expect(after({ detail: "Merge web#2 right after: the policy says so until backend#1 changes" })).toEqual([]);
     expect(after({ detail: "The draft in admin#3 waits for this. It has been live for a while" })).toEqual([]);
     expect(after({ detail: "After updating the policy, merge web#2 and check that it is live" })).toEqual([]);

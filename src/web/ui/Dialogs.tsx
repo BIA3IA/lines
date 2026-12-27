@@ -81,7 +81,7 @@ export function Finder() {
     const hit = (s: string) => words.every((w) => s.toLowerCase().includes(w));
     const thing = (k: Key, side: string, text = m.title(k) ?? k): Hit => {
       const p = m.pull(k);
-      const n = p && m.need(p);
+      const n = p && m.status(p);
       return { id: k, mark: n ? <Chip a={n.act} /> : <Mark k={k} />, name: text, side, run: () => select(k) };
     };
     const out: Hit[] = [];

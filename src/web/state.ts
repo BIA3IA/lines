@@ -182,24 +182,33 @@ export function toast(text: string, key?: Key) {
   toastTimer = setTimeout(() => set({ toast: null }), key ? 9000 : 3400);
 }
 /** Merges happen on GitHub, so the page is often in the background when one opens the way to a to-do. */
-let news: (() => void) | null = null;
+let news: { tasks: string[]; pulls: Key[] } | null = null;
 function remind(was: Model, m: Model) {
-  const due = m.w.tasks.filter((t) => {
+  const tasks = m.w.tasks.filter((t) => {
     const old = was.tasks.get(t.id);
-    return t.state === "todo" && old && was.order(old).first.length && !m.order(t).first.length;
+    return old && was.order(old).first.length && !m.order(t).first.length;
   });
-  const t = due[0];
-  const text = t ? `${m.when(t)}. Now by hand: ${due.length === 1 ? t.title : `${due.length} things`}` : "";
-  // What is left by hand comes first. Without that, it's the turn of the next pull request.
-  const next = m.pulls.find((p) => {
+  const pulls = m.pulls.filter((p) => {
     const old = was.pull(p.key);
-    return p.state === "open" && old && was.turn(old).first.some((o) => m.pull(o.first)?.merged) && !m.turn(p).first.length;
+    return old && was.turn(old).first.some((o) => m.pull(o.first)?.merged) && !m.turn(p).first.length;
   });
-  if (!t && !next) return;
-  const say = () =>
-    t ? toast(text, `task:${t.id}`) : next && toast(`Merged. Next in line: ${refText(next.key)}, ${next.title}`, next.key);
-  if (document.hidden) news = say;
-  else say();
+  if (!tasks.length && !pulls.length) return;
+  news = {
+    tasks: [...(news?.tasks ?? []), ...tasks.map((t) => t.id)],
+    pulls: [...(news?.pulls ?? []), ...pulls.map((p) => p.key)],
+  };
+}
+/** Says it when somebody looks. Until then things go on: a to-do can be done from the phone, and the next merge can be over. */
+function sayNews() {
+  const m = s.model;
+  if (!news || !m || document.hidden) return;
+  const due = news.tasks.flatMap((i) => m.tasks.get(i) ?? []).filter((t) => t.state === "todo" && !m.order(t).first.length);
+  const next = news.pulls.flatMap((k) => m.pull(k) ?? []).find((p) => p.state === "open" && !m.turn(p).first.length);
+  news = null;
+  const t = due[0];
+  // What is left by hand comes first. Without that, it's the turn of the next pull request.
+  if (t) toast(`${m.when(t)}. Now by hand: ${due.length === 1 ? t.title : `${due.length} things`}`, `task:${t.id}`);
+  else if (next) toast(`Merged. Next in line: ${refText(next.key)}, ${next.title}`, next.key);
 }
 export const github = (k: Key) => keyUrl(k);
 
@@ -234,6 +243,7 @@ function take(w: World, saved = false) {
   const { going, over } = model.roads();
   set({ model, link: saved ? "stale" : "live", plan: keep ? s.plan : ((going[0] ?? over[0]?.plan ?? w.plans[0])?.id ?? null) });
   arrive(!saved);
+  sayNews();
 }
 const feed = createFeed({
   // One that hangs, for example after the Mac slept, would hold up all the others.
@@ -312,10 +322,8 @@ export function start() {
   };
   const returnToPage = () => {
     if (document.hidden) return;
-    news?.();
-    news = null;
     // Not `refresh`: an answer that is on its way was asked for in the background and doesn't know about this visit.
-    void feed.load();
+    void feed.load().then(sayNews);
     listen();
   };
   const reconnect = () => {
