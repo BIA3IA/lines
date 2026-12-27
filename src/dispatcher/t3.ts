@@ -1,6 +1,6 @@
 /** Starts and reads T3 Code threads with the `t3 thread` command. It runs as the same user as T3 Code, so it needs no credential. */
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { Refused, type Seen } from "./outcome.ts";
@@ -92,39 +92,78 @@ interface Listed {
 const busy = ({ thread: t }: Shown) =>
   !!t.activeRunId || t.pendingRequestCount > 0 || !["completed", "failed", "error", "interrupted", "cancelled"].includes(t.status);
 
+/** The two ways git writes an address: ssh://git@github.com/acme/web.git and git@github.com:acme/web.git. */
+const ADDRESS = /^(https|ssh):\/\/(?:[^@/\s]+@)?(\w[\w.-]*)(?::\d+)?\/([^/\s]+\/[^/\s]+?)(?:\.git)?\/?$/i;
+const SHORT_ADDRESS = /^()(?:[^@/:\s]+@)?(\w[\w.-]*):\/?([^/\s]+\/[^/\s]+?)(?:\.git)?\/?$/;
+const GITHUB = /^(?:www\.|ssh\.)?github\.com$/i;
+/** Where people keep their clones: ~/code/web, or ~/code/acme/web. */
+const PLACES = ["code", "projects", "src", "dev", "repos"];
+function usualRoots(): string[] {
+  const inside = (dir: string) => {
+    try {
+      return readdirSync(dir, { withFileTypes: true })
+        .filter((e) => !e.isFile() && !e.name.startsWith("."))
+        .map((e) => join(dir, e.name))
+        .sort();
+    } catch {
+      return [];
+    }
+  };
+  return [...PLACES.map((p) => join(homedir(), p)).flatMap((p) => [...inside(p), p]), homedir()];
+}
+
 export interface T3Options {
+  /** The organization its repos belong to. */
+  org: string;
   /** Folders that hold clones, in order of preference. */
   roots?: string[];
   scratch?: string;
   exec?: Exec;
 }
 export class T3 implements Threads {
-  private roots: string[];
+  private org: string;
+  private roots: () => string[];
   private scratch: string;
   private exec: Exec;
-  constructor(o: T3Options = {}) {
-    this.roots = o.roots ?? [join(homedir(), "code/polinetwork"), homedir()];
+  constructor(o: T3Options) {
+    this.org = o.org;
+    // Read each time: a clone can be added while the dispatcher runs.
+    this.roots = () => o.roots ?? usualRoots();
     this.scratch = o.scratch ?? join(process.env.T3CODE_HOME ?? join(homedir(), ".t3"), "scratch");
     this.exec = o.exec ?? exec;
   }
 
+  /** A folder with the right name can be somebody else's repo, a fork, or a copy on another server. */
+  private async isClone(path: string, repo: string): Promise<boolean> {
+    const from = (await this.exec(["git", "-C", path, "remote", "get-url", "origin"]).catch(() => "")).trim();
+    const [, scheme, host, name] = ADDRESS.exec(from) ?? SHORT_ADDRESS.exec(from) ?? [];
+    if (!host || name?.toLowerCase() !== `${this.org}/${repo}`.toLowerCase()) return false;
+    if (GITHUB.test(host)) return true;
+    // Somebody with two accounts has names of their own for GitHub in SSH's settings. Only SSH knows where they lead.
+    if (/https/i.test(scheme ?? "")) return false;
+    const ssh = await this.exec(["ssh", "-G", host]).catch(() => "");
+    return GITHUB.test(/^hostname (\S+)$/m.exec(ssh)?.[1] ?? "");
+  }
+  /** The folders that have a repo's name, whatever is in them. */
+  private folders = (repo: string) => [...new Set(this.roots().map((r) => join(r, repo)))].filter((p) => existsSync(join(p, ".git")));
+  /** Null: T3 Code doesn't know this folder. */
+  private listed = (path: string): Promise<Listed[] | null> =>
+    this.exec(["t3", "thread", "list", "--project", path, "--json"]).then(
+      (out) => JSON.parse(out) as Listed[],
+      (e: Error) => {
+        if (/No T3 Code project matches/.test(e.message)) return null;
+        throw e;
+      },
+    );
   /** The first clone of the repo that T3 Code knows as a project. */
   private async project(repo: string): Promise<string> {
-    const clones = this.roots.map((r) => join(r, repo)).filter((p) => existsSync(join(p, ".git")));
-    for (const path of clones) {
-      const known = await this.exec(["t3", "thread", "list", "--project", path, "--json"]).then(
-        () => true,
-        (e: Error) => {
-          if (/No T3 Code project matches/.test(e.message)) return false;
-          throw e;
-        },
-      );
-      if (known) return path;
-    }
+    const clones: string[] = [];
+    for (const path of this.folders(repo)) if (await this.isClone(path, repo)) clones.push(path);
+    for (const path of clones) if (await this.listed(path)) return path;
     throw new Refused(
       clones.length
         ? `Add ${clones[0]} as a project in T3 Code first.`
-        : `Clone ${repo} on Naydra and add it as a project in T3 Code first.`,
+        : `Clone ${this.org}/${repo} on the machine that runs your agents, for example into ~/code, and add it as a project in T3 Code first.`,
     );
   }
 
@@ -149,8 +188,19 @@ export class T3 implements Threads {
     return id;
   }
   async find(l: Lost) {
-    const where = l.repo ? await this.project(l.repo) : this.scratch;
-    const list = JSON.parse(await this.exec(["t3", "thread", "list", "--project", where, "--json"])) as Listed[];
+    const list: Listed[] = [];
+    if (l.repo) {
+      // In every folder it can be in: with another clone, or another version of this file, it may have started elsewhere. Only
+      // the run's id in the first message counts, so it does no harm to look into a folder where nothing would be started now.
+      const lists: Listed[][] = [];
+      for (const path of this.folders(l.repo)) {
+        const threads = await this.listed(path);
+        if (threads) lists.push(threads);
+      }
+      // Says what is missing.
+      if (!lists.length) await this.project(l.repo);
+      list.push(...lists.flat());
+    } else list.push(...(JSON.parse(await this.exec(["t3", "thread", "list", "--project", this.scratch, "--json"])) as Listed[]));
     const since = l.created ? +new Date(l.created) - SLACK : 0;
     const candidates = list.filter((t) => !t.parentThreadId && Date.parse(t.createdAt) >= since);
     const likely = (t: Listed) => t.title.trim() === l.title.trim();
