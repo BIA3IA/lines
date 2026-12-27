@@ -3,7 +3,7 @@ import type { Ref } from "react";
 import { age, DEPENDABOT, type Duty, plural } from "../../shared/logic";
 import type { Action } from "../../shared/types";
 import { select, set, toPlan, useModel, useUI } from "../state";
-import { Chain, Flaps, Flow, flow, HandOff, planStyle, Ring, Row, Section, Sign, Strip } from "../ui/bits";
+import { Chain, Flaps, Flow, flow, HandOff, HaveReviewed, Item, planStyle, Ring, Row, Section, Sign, Strip } from "../ui/bits";
 import { Icon } from "../ui/icons";
 import { Network } from "../ui/Network";
 import { Pattern } from "../ui/Pattern";
@@ -136,6 +136,17 @@ export function Now() {
             </div>
           </Section>
         )}
+        {!filter && d.unasked.length > 0 && (
+          <Section key="unasked" title="Open for review" side={<span className="soft">nobody was asked by name</span>}>
+            <div className="rows">
+              <Flow>
+                {d.unasked.map((x) => (
+                  <Row key={x.key} d={x} min side={<HaveReviewed k={x.key} />} />
+                ))}
+              </Flow>
+            </div>
+          </Section>
+        )}
         {!filter && d.ready.length > 0 && (
           <Section key="ready" title="Ready to hand off" side={<span className="soft">nobody on it, nothing in the way</span>}>
             <div className="rows">
@@ -147,11 +158,17 @@ export function Now() {
             </div>
           </Section>
         )}
+        {!filter && d.later.length > 0 && (
+          <Section key="later" title="By hand, after a merge" side={<span className="soft">comes up by itself</span>}>
+            <Rows l={d.later} />
+          </Section>
+        )}
         {!filter && d.wait.length > 0 && (
           <Section key="wait" title="You’re waiting on">
             <Rows l={d.wait} />
           </Section>
         )}
+        {!filter && d.elsewhere.length > 0 && <Elsewhere key="elsewhere" l={d.elsewhere} />}
         {!filter && (
           <Section
             key="moved"
@@ -227,6 +244,28 @@ export function Now() {
         </motion.p>
       </Flow>
     </>
+  );
+}
+
+/** Everybody else's pull requests, folded away. Nothing here is for the user, but it should be possible to look. */
+function Elsewhere({ l, ref }: { l: Duty[]; ref?: Ref<HTMLElement> }) {
+  const open = useUI((s) => s.elsewhere);
+  return (
+    <motion.section {...flow} ref={ref} className="past sec">
+      <button type="button" className="fold" aria-expanded={open} onClick={() => set({ elsewhere: !open })}>
+        <Icon n="people" />
+        {plural(l.length, "more pull request")} by the others
+        <i />
+        <Icon n="fwd" />
+      </button>
+      <Flow>
+        {open && (
+          <Item key="list">
+            <Rows l={l} />
+          </Item>
+        )}
+      </Flow>
+    </motion.section>
   );
 }
 

@@ -1,7 +1,7 @@
 /** One store for the page: the world from the server, and where the user is in it. */
 import { useSyncExternalStore } from "react";
 import { flushSync } from "react-dom";
-import { keyUrl, Model } from "../shared/logic";
+import { keyUrl, Model, refText } from "../shared/logic";
 import type { Action, Key, RunKind, World } from "../shared/types";
 import { createFeed, parseWorld } from "./feed";
 
@@ -33,11 +33,14 @@ export interface State {
   showDone: boolean;
   /** The finished plans are unfolded. */
   past: boolean;
+  /** The others' pull requests on "Now" are unfolded. */
+  elsewhere: boolean;
   trail: Key[];
   at: number;
   find: boolean;
   compose: Composer | null;
-  toast: { n: number; text: string } | null;
+  /** `key`: what a tap on it opens. */
+  toast: { n: number; text: string; key?: Key } | null;
 }
 
 const PREFS = "lines-prefs";
@@ -69,6 +72,7 @@ let s: State = {
   days: 7,
   showDone: false,
   past: false,
+  elsewhere: false,
   trail: [],
   at: -1,
   find: false,
@@ -171,10 +175,40 @@ export function toPlan(id: string, key?: Key) {
   select(key ?? `plan:${id}`, { quiet: true });
 }
 let toastTimer: ReturnType<typeof setTimeout>;
-export function toast(text: string) {
+export function toast(text: string, key?: Key) {
   clearTimeout(toastTimer);
-  set({ toast: { n: Date.now(), text } });
-  toastTimer = setTimeout(() => set({ toast: null }), 3400);
+  set({ toast: { n: Date.now(), text, key } });
+  // One that leads somewhere has to be read and reached.
+  toastTimer = setTimeout(() => set({ toast: null }), key ? 9000 : 3400);
+}
+/** Merges happen on GitHub, so the page is often in the background when one opens the way to a to-do. */
+let news: { tasks: string[]; pulls: Key[] } | null = null;
+function remind(was: Model, m: Model) {
+  const tasks = m.w.tasks.filter((t) => {
+    const old = was.tasks.get(t.id);
+    return old && was.order(old).first.length && !m.order(t).first.length;
+  });
+  const pulls = m.pulls.filter((p) => {
+    const old = was.pull(p.key);
+    return old && was.turn(old).first.some((o) => m.pull(o.first)?.merged) && !m.turn(p).first.length;
+  });
+  if (!tasks.length && !pulls.length) return;
+  news = {
+    tasks: [...(news?.tasks ?? []), ...tasks.map((t) => t.id)],
+    pulls: [...(news?.pulls ?? []), ...pulls.map((p) => p.key)],
+  };
+}
+/** Says it when somebody looks. Until then things go on: a to-do can be done from the phone, and the next merge can be over. */
+function sayNews() {
+  const m = s.model;
+  if (!news || !m || document.hidden) return;
+  const due = news.tasks.flatMap((i) => m.tasks.get(i) ?? []).filter((t) => t.state === "todo" && !m.order(t).first.length);
+  const next = news.pulls.flatMap((k) => m.pull(k) ?? []).find((p) => p.state === "open" && !m.turn(p).first.length);
+  news = null;
+  const t = due[0];
+  // What is left by hand comes first. Without that, it's the turn of the next pull request.
+  if (t) toast(`${m.when(t)}. Now by hand: ${due.length === 1 ? t.title : `${due.length} things`}`, `task:${t.id}`);
+  else if (next) toast(`Merged. Next in line: ${refText(next.key)}, ${next.title}`, next.key);
 }
 export const github = (k: Key) => keyUrl(k);
 
@@ -203,11 +237,13 @@ function arrive(last: boolean) {
 /** Shows a world: the saved copy first, then what the server sends. */
 function take(w: World, saved = false) {
   const model = new Model({ ...w, now: new Date().toISOString() });
+  if (s.model) remind(s.model, model);
   // A plan that finishes while it's open stays open. The next visit starts with one that is under way.
   const keep = s.plan && model.plans.has(s.plan) && (s.model || !model.finished(s.plan));
   const { going, over } = model.roads();
   set({ model, link: saved ? "stale" : "live", plan: keep ? s.plan : ((going[0] ?? over[0]?.plan ?? w.plans[0])?.id ?? null) });
   arrive(!saved);
+  sayNews();
 }
 const feed = createFeed({
   // One that hangs, for example after the Mac slept, would hold up all the others.
@@ -287,7 +323,7 @@ export function start() {
   const returnToPage = () => {
     if (document.hidden) return;
     // Not `refresh`: an answer that is on its way was asked for in the background and doesn't know about this visit.
-    void feed.load();
+    void feed.load().then(sayNews);
     listen();
   };
   const reconnect = () => {

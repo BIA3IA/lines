@@ -70,6 +70,7 @@ const Body = {
   watch: z.object({ on: z.boolean() }),
   answer: z.object({ text: z.string().min(1).max(2000) }),
   task: z.object({ state: z.enum(["todo", "asked", "done"]) }),
+  order: z.object({ ignored: z.boolean() }),
   addTask: z.object({
     title: z.string().min(2).max(120),
     who: z.string().min(1).max(40).default("You"),
@@ -285,6 +286,7 @@ export function createApp(o: AppOptions) {
     if (signal.aborted) return { jobs: [], watch: [] };
     store.heard(version);
     const clientVersion = Number(version);
+    store.withdrawWakes();
     let list = jobs(clientVersion);
     if (!list.length) {
       await new Promise<void>((done) => {
@@ -299,6 +301,7 @@ export function createApp(o: AppOptions) {
         signal.addEventListener("abort", end, { once: true });
       });
       if (signal.aborted) return { jobs: [], watch: [] };
+      store.withdrawWakes();
       list = jobs(clientVersion);
     }
     const messages = store.outbox().filter((x) => x.type === "say" || x.type === "wake");
@@ -616,7 +619,7 @@ export function createApp(o: AppOptions) {
       store.note(b.key, b.text);
       return json({ ok: true });
     }
-    const m = /^\/api\/(runs|tasks|questions)\/([\w-]+)(?:\/(\w+))?$/.exec(url.pathname);
+    const m = /^\/api\/(runs|tasks|questions|orders)\/([\w-]+)(?:\/(\w+))?$/.exec(url.pathname);
     if (m && req.method === "POST") {
       const [, what, id, verb] = m as unknown as [string, string, string, string | undefined];
       if (what === "runs" && verb === "cancel") return json(store.cancelRun(id));
@@ -624,6 +627,7 @@ export function createApp(o: AppOptions) {
       if (what === "runs" && verb === "keep") return json(store.keep(id));
       if (what === "runs" && verb === "watch") return json(watch(id, (await read(req, Body.watch)).on));
       if (what === "tasks" && !verb) return json(store.updateTask(id, await read(req, Body.task)));
+      if (what === "orders" && !verb) return json(store.ignoreOrder(id, (await read(req, Body.order)).ignored));
       if (what === "questions" && verb === "answer") return json(store.answer(id, (await read(req, Body.answer)).text));
     }
     return json({ error: "Not found" }, 404);

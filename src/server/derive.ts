@@ -1,6 +1,6 @@
 /** Turns GitHub's data into items with a plan, a CodeRabbit state and a short text. Pure functions. */
 import { MIN_SUB_ISSUES, type PlanConfig, ROADS, SPARE_COLORS, STREAMS } from "../../config/plans";
-import type { Finding, Item, Key, OpenRoadmapRoot, Plan, PlanSetup, Pull, Rabbit, RabbitState, Review, Talk } from "../shared/types";
+import type { Finding, Item, Key, OpenRoadmapRoot, Plan, PlanSetup, Pull, Rabbit, RabbitState, Review, Talk, Task } from "../shared/types";
 import { LATEST, type Raw, type RawIssue, type RawPull, type RawThread, rawKey } from "./raw";
 
 const RABBIT = "coderabbitai";
@@ -15,6 +15,42 @@ export function shortTitle(t: string): string {
     .replace(/:? roadmap$/i, "")
     .trim();
   return s ? s[0]?.toUpperCase() + s.slice(1) : t;
+}
+
+const ONE = String.raw`(?:https://github\.com/PoliNetworkOrg/[\w.-]+/(?:pull|issues)/\d+|[\w.-]+#\d+)`;
+const SOME = String.raw`((?:(?:both|the|pull requests?|prs?)\s+){0,2}${ONE}(?:(?:\s*,\s*|\s*,?\s+and\s+)${ONE})*)`;
+/** "is not merged", "isn't merged", "never deployed": the opposite of what it waits for. */
+const NOT = String.raw`(?:not|never|no|cannot)\b|\w+n[’']t\b`;
+/** "don't wait until …", "not after …" */
+const FREE = String.raw`(?<!(?:\bnot|n[’']t|\bnever|\bno need to)\s+)`;
+/** "after backend#1 is merged and deployed", "once you merge backend#1". The names have to stand right there, or it's about something else. */
+const AFTER = [
+  new RegExp(
+    String.raw`${FREE}\b(?:after|once|when|wait (?:until|for))\s+${SOME}\s+(?:(?!${NOT})[\w’']+\s+){0,3}(?:merged|deployed|live|released|production)\b`,
+    "gi",
+  ),
+  new RegExp(String.raw`${FREE}\b(?:after|once|when)\s+(?:you\s+)?(?:merg|deploy|releas)\w*\s+${SOME}`, "gi"),
+];
+/**
+ * What a to-do comes after, when only its text says so: "After backend#316 is deployed: …". Only the title, the reason and
+ * what stands before the first step count. A condition inside one step doesn't hold up the others.
+ */
+export function afterIn(t: Pick<Task, "title" | "why" | "detail" | "gates">, known: (k: Key) => boolean): Key[] {
+  const intro = t.detail.split(/^\s*(?:(?:\d+[.)]|[-*+]|#+)\s|```)/m)[0] ?? "";
+  // `web#2`, **web#2** and [web#2](…) are the same as web#2. A link with other words, or only #2, is where it leads.
+  const text = [t.title, t.why, intro]
+    .join("\n")
+    .replace(/\[([^\]\n]*)\]\(([^)\s]*)\)/g, (_, label: string, url: string) =>
+      /[\w.-]#\d/.test(label) ? label : url.replace(/(\/(?:pull|issues)\/\d+)[/#?].*/, "$1"),
+    )
+    .replace(/[`*<>]/g, "");
+  const out = new Set<Key>();
+  for (const said of AFTER.flatMap((r) => [...text.matchAll(r)].map((m) => m[1] ?? "")))
+    for (const m of said.matchAll(/([\w.-]+)(?:\/(?:pull|issues)\/|#)(\d+)/gi)) {
+      const k = `${m[1]}#${m[2]}`;
+      if (known(k) && !t.gates.includes(k)) out.add(k);
+    }
+  return [...out];
 }
 
 /** Tags that say what an issue is, not what it's about. */
@@ -229,6 +265,8 @@ export function derive(
   team: string[] = [],
   now = Date.now(),
   saved: PlanSetup[] = [],
+  /** What an order or a to-do is about. It stays while it's open, however old it is. */
+  tied: ReadonlySet<Key> = new Set(),
 ): { plans: Plan[]; items: Item[]; openRoots: OpenRoadmapRoot[] } {
   const known = new Set(team);
   const all = new Map(raws.map((r) => [rawKey(r), r]));
@@ -343,7 +381,7 @@ export function derive(
 
   const recent = (t: string | null, days: number) => !!t && now - +new Date(t) < days * 864e5;
   /** Open issues that hold something else up stay, however old they are. */
-  const holding = new Set(issues.filter((i) => i.state === "OPEN").flatMap((i) => some(i.blockedBy).map(rawKey)));
+  const holding = new Set([...tied, ...issues.filter((i) => i.state === "OPEN").flatMap((i) => some(i.blockedBy).map(rawKey))]);
   const items: Item[] = [];
   const base = (r: Raw) => ({
     key: rawKey(r),
@@ -375,7 +413,7 @@ export function derive(
       continue;
     }
     const open = r.state === "OPEN";
-    if (!(open ? recent(r.updatedAt, 200) : recent(r.mergedAt ?? r.closedAt, 30))) continue;
+    if (!(open ? tied.has(k) || recent(r.updatedAt, 200) : recent(r.mergedAt ?? r.closedAt, 30))) continue;
     const refs = mentions(r, all);
     const closes = some(r.closingIssuesReferences)
       .map(rawKey)
@@ -403,6 +441,8 @@ export function derive(
       outside: !!r.isCrossRepository && !known.has(login(r)),
       talk: open ? talk(r, known) : [],
       requested: open ? some(r.reviewRequests).flatMap((q) => q.requestedReviewer?.login ?? []) : [],
+      // Lines doesn't read who is in it, and GitHub may not even say which one it is.
+      askedTeam: open && some(r.reviewRequests).some((q) => !q.requestedReviewer?.login),
       reviews: open ? reviews(r) : [],
       threads: open ? some(r.reviewThreads).filter((t) => !t.isResolved && t.comments.nodes[0]?.author?.login !== RABBIT).length : 0,
       rabbit: open && login(r) !== "dependabot" ? rabbit(r) : null,

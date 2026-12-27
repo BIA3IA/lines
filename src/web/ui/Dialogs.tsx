@@ -1,10 +1,10 @@
 import { animate, motion, useIsPresent, useMotionValue, useMotionValueEvent } from "motion/react";
 import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { refText } from "../../shared/logic";
+import { age, refText } from "../../shared/logic";
 import type { Key, RunKind } from "../../shared/types";
 import { type Composer, calm, github, go, select, send, set, toast, useModel, useUI, VIEWS } from "../state";
 import { KIND, useDispatcher } from "../views/Agents";
-import { Chip, cx, Face, Mark, Ring } from "./bits";
+import { Chip, cx, Face, GitHubLink, Mark, onIt, Ring } from "./bits";
 import { SHEET, sparksFrom, useSwipeAway } from "./effects";
 import { Icon } from "./icons";
 import { Pattern } from "./Pattern";
@@ -81,7 +81,7 @@ export function Finder() {
     const hit = (s: string) => words.every((w) => s.toLowerCase().includes(w));
     const thing = (k: Key, side: string, text = m.title(k) ?? k): Hit => {
       const p = m.pull(k);
-      const n = p && m.need(p);
+      const n = p && m.status(p);
       return { id: k, mark: n ? <Chip a={n.act} /> : <Mark k={k} />, name: text, side, run: () => select(k) };
     };
     const out: Hit[] = [];
@@ -185,8 +185,54 @@ const NOTE: Partial<Record<RunKind, string>> = {
   "look-after": "The agent pushes to the pull request’s branch and answers under your name. It never merges.",
   "rabbit-fix": "The agent pushes to the pull request’s branch and answers under your name.",
 };
+/** An issue that belongs to somebody else. Two people on one thing is the mistake that Lines is there to prevent. */
+function TakeOver({ k, who, onYes }: { k: Key; who: string[]; onYes: () => void }) {
+  const m = useModel();
+  const i = m.issue(k);
+  const them = who.join(" and ");
+  return (
+    <div className="take-over">
+      <header data-grip>
+        {who.slice(0, 3).map((u) => (
+          <Face key={u} u={u} size={46} />
+        ))}
+        <div>
+          <b>{onIt(who)}</b>
+          <span>{m.title(k)}</span>
+        </div>
+      </header>
+      <p>
+        This issue is assigned to {them}, so take it that the work has started, even without a pull request. The last change to the issue
+        was {age(i?.updated ?? null, m.now)}.
+      </p>
+      <p>
+        If you take it over, you may both do the same work. Better ask first. Lines only adds you to the issue. It never takes anybody off
+        it.
+      </p>
+      <footer>
+        <GitHubLink k={k}>Ask on GitHub</GitHubLink>
+        <span className="gap" />
+        <button type="button" className="btn" onClick={onYes}>
+          Take it over anyway
+        </button>
+        <button type="button" className="btn on" onClick={() => set({ compose: null })}>
+          Leave it to them
+        </button>
+      </footer>
+    </div>
+  );
+}
 export function Compose({ c }: { c: Composer }) {
   const m = useModel();
+  const theirs = c.kind === "work" && c.key ? m.issue(c.key) : undefined;
+  // Decided when it opens: the dialog must not turn into another one while the user writes.
+  const [who, setWho] = useState(() => (theirs && m.state(theirs) === "taken" ? m.others(theirs) : []));
+  const field = useRef<HTMLTextAreaElement>(null);
+  const warned = useRef(who.length > 0);
+  // The button that had the focus is gone, and what comes next is the text.
+  useEffect(() => {
+    if (warned.current && !who.length) field.current?.focus();
+  }, [who]);
   const link = useDispatcher();
   const [text, setText] = useState(() => (c.key ? m.brief(c.kind, c.key) : ""));
   const [busy, setBusy] = useState(false);
@@ -217,72 +263,77 @@ export function Compose({ c }: { c: Composer }) {
     toast(link.on ? "On its way to Naydra" : "Saved. It goes out when Naydra connects.");
   };
   return (
-    <Dialog label="Tell an agent" className="compose" onClose={() => set({ compose: null })}>
-      <form
-        onSubmit={(e) => {
-          e.preventDefault();
-          void submit(e.currentTarget.querySelector("[type=submit]") ?? e.currentTarget);
-        }}
-      >
-        <header className="a-agent" data-grip>
-          <Pattern act="agent" />
-          <Icon n="agent" />
-          <div>
-            <b>{c.key ? KIND[c.kind] : "New task for an agent"}</b>
-            {c.key && <span>{m.title(c.key)}</span>}
-          </div>
-        </header>
-        {cautions.length > 0 && (
-          <div className="caution">
-            <b>Before you send it</b>
-            {cautions.join(" ")}
-          </div>
-        )}
-        <label>
-          What it should do
-          <textarea
-            value={text}
-            onChange={(e) => setText(e.target.value)}
-            rows={6}
-            required
-            maxLength={8000}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) e.currentTarget.form?.requestSubmit();
-            }}
-          />
-        </label>
-        {follow && (
-          <label className="switch">
-            <input type="checkbox" role="switch" aria-checked={stay} checked={stay} onChange={(e) => setStay(e.target.checked)} />
-            <span>
-              {follow}
-              <small>
-                {c.kind === "review"
-                  ? mine
-                    ? "GitHub doesn’t let you approve your own pull request, so it only comments."
-                    : "It wakes up for new commits and answers. T3 Code asks you before it approves."
-                  : "It wakes up for comments from CodeRabbit and the team, failing checks and conflicts."}
-              </small>
-            </span>
+    <Dialog label={who.length ? "Somebody else is on it" : "Tell an agent"} className="compose" onClose={() => set({ compose: null })}>
+      {who.length > 0 && c.key ? (
+        <TakeOver k={c.key} who={who} onYes={() => setWho([])} />
+      ) : (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void submit(e.currentTarget.querySelector("[type=submit]") ?? e.currentTarget);
+          }}
+        >
+          <header className="a-agent" data-grip>
+            <Pattern act="agent" />
+            <Icon n="agent" />
+            <div>
+              <b>{c.key ? KIND[c.kind] : "New task for an agent"}</b>
+              {c.key && <span>{m.title(c.key)}</span>}
+            </div>
+          </header>
+          {cautions.length > 0 && (
+            <div className="caution">
+              <b>Before you send it</b>
+              {cautions.join(" ")}
+            </div>
+          )}
+          <label>
+            What it should do
+            <textarea
+              ref={field}
+              value={text}
+              onChange={(e) => setText(e.target.value)}
+              rows={6}
+              required
+              maxLength={8000}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) e.currentTarget.form?.requestSubmit();
+              }}
+            />
           </label>
-        )}
-        {p?.outside && c.kind === "review" && (
-          <p className="soft">The author isn’t on the team: the agent only reads the code and never approves it.</p>
-        )}
-        {assigns && (
-          <p className="soft">When the agent starts, the issue is assigned to you on GitHub, so the others see that it’s taken.</p>
-        )}
-        {NOTE[c.kind] && <p className="soft">{NOTE[c.kind]}</p>}
-        <footer>
-          <button type="button" className="btn" onClick={() => set({ compose: null })}>
-            Cancel
-          </button>
-          <button type="submit" className="btn p a-agent" disabled={busy || !text.trim()}>
-            <Icon n="send" />
-            Send to Naydra
-          </button>
-        </footer>
-      </form>
+          {follow && (
+            <label className="switch">
+              <input type="checkbox" role="switch" aria-checked={stay} checked={stay} onChange={(e) => setStay(e.target.checked)} />
+              <span>
+                {follow}
+                <small>
+                  {c.kind === "review"
+                    ? mine
+                      ? "GitHub doesn’t let you approve your own pull request, so it only comments."
+                      : "It wakes up for new commits and answers. T3 Code asks you before it approves."
+                    : "It wakes up for comments from CodeRabbit and the team, failing checks and conflicts."}
+                </small>
+              </span>
+            </label>
+          )}
+          {p?.outside && c.kind === "review" && (
+            <p className="soft">The author isn’t on the team: the agent only reads the code and never approves it.</p>
+          )}
+          {assigns && (
+            <p className="soft">When the agent starts, the issue is assigned to you on GitHub, so the others see that it’s taken.</p>
+          )}
+          {NOTE[c.kind] && <p className="soft">{NOTE[c.kind]}</p>}
+          <footer>
+            <button type="button" className="btn" onClick={() => set({ compose: null })}>
+              Cancel
+            </button>
+            <button type="submit" className="btn p a-agent" disabled={busy || !text.trim()}>
+              <Icon n="send" />
+              Send to Naydra
+            </button>
+          </footer>
+        </form>
+      )}
     </Dialog>
   );
 }

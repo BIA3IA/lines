@@ -1,13 +1,28 @@
-import type { ReactNode } from "react";
+import type { CSSProperties, ReactNode } from "react";
 import type { Action } from "../../shared/types";
+
+/** Where the lanes of the merge meet, the room one block takes with its gap, and half of a rounded corner. */
+const [JOIN, SLOT, BEND] = [118, 32, 8];
+/** Lanes from the outside in, so that the outer ones run into the inner ones and all of them into the middle. */
+const LANES = [-46, 18, 46, -18].map((off, n) => {
+  const d = Math.abs(off);
+  const s = Math.sign(off);
+  const b = BEND * Math.SQRT1_2;
+  return {
+    d: `M-40 ${60 + off}H${JOIN - d - BEND}Q${JOIN - d} ${60 + off} ${JOIN - d + b} ${60 + off - s * b}L${JOIN - b} ${60 + s * b}Q${JOIN} 60 ${JOIN + BEND} 60H260`,
+    // Every lane has one slot in four. A slope is longer than the way straight on, and without that the blocks would meet.
+    from: -(n * SLOT + d * (Math.SQRT2 - 1)),
+  };
+});
 
 /** Every action has its own moving artwork, so a sign can be recognised before it is read. */
 const ART: Partial<Record<Action, ReactNode>> = {
-  // Two tracks becoming one.
+  // Four tracks becoming one. The trains of each fit into the gaps of the others.
   merge: (
-    <g className="flow">
-      {[0, 1, 2, 3].map((n) => (
-        <path key={n} d={`M-20 ${14 + n * 26}H60l${40 - n * 12} ${40 - n * 26 + 6}H260`} />
+    <g className="zip">
+      <path className="bed" d={LANES.map((l) => l.d).join("")} />
+      {LANES.map((l) => (
+        <path key={l.d} d={l.d} style={{ "--from": `${l.from}px` } as CSSProperties} />
       ))}
     </g>
   ),

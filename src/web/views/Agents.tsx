@@ -36,7 +36,7 @@ export const face = (r: Run): [Action, string] =>
 export function PullLine({ m, k }: { m: Model; k: string }) {
   const p = m.pull(k);
   if (!p) return null;
-  const n = m.need(p);
+  const n = m.status(p);
   return (
     <Mini k={k} act={n?.act ?? (p.merged ? "done" : "stop")}>
       <b>{refText(k)}</b> {n ? n.verb : p.merged ? "Merged" : "Closed"}
@@ -254,7 +254,7 @@ export function Agents() {
               <Flow>
                 {by.map((t) => (
                   <Item key={t.id}>
-                    <Mini k={`task:${t.id}`} act={t.kind} />
+                    <Mini k={`task:${t.id}`} />
                   </Item>
                 ))}
               </Flow>

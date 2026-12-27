@@ -36,6 +36,7 @@ Look at UI changes in dark, light and at 390 px wide before you call them done.
 - A job type the running dispatcher doesn't know has to wait for its version (`DISPATCHER` and `DISPATCHER_TIDY` in `store.ts`). The server updates first, the box later, and what the old one can do must go on.
 - `src/server/derive.ts` is pure: GitHub's data and the saved plan looks in, items out.
 - A new plan needs no commit: its looks go through `lines_plan`, its contents and order stay on GitHub. Whether it's finished is worked out each time (`finished()` in `logic.ts`), never stored.
+- A to-do and the merge it belongs to are one job, and so are pull requests that go in one after the other. Whatever shows one of them has to name the next (`order()`, `turn()` and `steps()` in `logic.ts`).
 - Colour has meaning. Action colours (`--merge`, `--review`, …) are only for actions, plan colours only for plans.
 - Every animation stops with `prefers-reduced-motion`.
 - Hover effects on cards go inside `@media (hover: hover)`. On a phone every touch would set them off.

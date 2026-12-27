@@ -4,8 +4,8 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { Observation } from "../dispatcher/dispatch";
 import { ACTIVE, connected, isActive, Model, pushedBy } from "../shared/logic";
-import type { Follow, Key, Note, PlanSetup, Question, Run, RunKind, Task, World } from "../shared/types";
-import { derive, reviewers } from "./derive";
+import type { Follow, Key, MergeOrder, Note, PlanSetup, Question, Run, RunKind, Task, World } from "../shared/types";
+import { afterIn, derive, reviewers } from "./derive";
 import { links, type Raw, rawKey, tidy } from "./raw";
 
 /** The first dispatcher that can wake agents and ask for reviews says 2. */
@@ -109,7 +109,7 @@ export class Store {
   private stamps = new Map<string, string>();
   private linked = new Map<string, string>();
   private people: string[] = [];
-  private derived: (ReturnType<typeof derive> & ReturnType<typeof reviewers>) | null = null;
+  private derived: (ReturnType<typeof derive> & ReturnType<typeof reviewers> & { tied: Set<Key> }) | null = null;
   private listeners = new Set<() => void>();
   private pages = new Set<() => void>();
   version = Date.now();
@@ -126,7 +126,7 @@ export class Store {
     this.db.run("PRAGMA journal_mode=WAL");
     this.db.run("CREATE TABLE IF NOT EXISTS gh(key TEXT PRIMARY KEY, json TEXT NOT NULL)");
     // Small documents that always load together: one table each, stored as JSON.
-    for (const t of ["tasks", "runs", "questions", "notes", "outbox", "plans"])
+    for (const t of ["tasks", "runs", "questions", "notes", "outbox", "plans", "orders"])
       this.db.run(`CREATE TABLE IF NOT EXISTS ${t}(id TEXT PRIMARY KEY, created TEXT NOT NULL, json TEXT NOT NULL)`);
     for (const [name, on] of Object.entries(INDEXES)) this.db.run(`CREATE INDEX IF NOT EXISTS ${name} ON ${on}`);
     this.db.run("CREATE TABLE IF NOT EXISTS mine(key TEXT PRIMARY KEY, text TEXT NOT NULL)");
@@ -145,7 +145,7 @@ export class Store {
   set(k: string, v: string) {
     this.db.query("INSERT INTO kv VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").run(k, v);
   }
-  private put(table: "tasks" | "runs" | "questions" | "notes" | "outbox" | "plans", o: { id: string; created?: string }) {
+  private put(table: "tasks" | "runs" | "questions" | "notes" | "outbox" | "plans" | "orders", o: { id: string; created?: string }) {
     this.db
       .query(`INSERT INTO ${table} VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET json=excluded.json`)
       .run(o.id, o.created ?? now(), JSON.stringify(o));
@@ -294,15 +294,28 @@ export class Store {
   openPullIds = () => [...this.raws.values()].filter((r) => r.__typename === "PullRequest" && r.state === "OPEN").map((r) => r.id);
   githubState = (key: Key) => this.raws.get(key)?.state;
 
+  /** What an order or an open to-do is about. GitHub's side of it has to stay in view, however long nobody touches it. */
+  private tied(tasks: Task[]): Set<Key> {
+    const l = tasks.flatMap((t) => (t.state === "done" ? [] : [...t.gates, ...(t.after ?? afterIn(t, (k) => this.raws.has(k)))]));
+    for (const o of this.orders()) l.push(o.first, o.next);
+    return new Set(l.filter((k) => this.githubState(k) === "OPEN"));
+  }
+
   world(): World {
-    if (!this.derived) {
+    const saved = this.all<Task>("tasks");
+    const tied = this.tied(saved);
+    if (!this.derived || [...tied].some((k) => !this.derived?.tied.has(k))) {
       const raws = [...this.raws.values()];
-      this.derived = { ...derive(raws, this.people, Date.now(), this.setups()), ...reviewers(raws, this.people) };
+      this.derived = { ...derive(raws, this.people, Date.now(), this.setups(), tied), ...reviewers(raws, this.people), tied };
     }
     const { plans, items, team, reviewers: usual } = this.derived;
     const planOf = new Map(items.map((i) => [i.key, i.plan]));
     // A to-do moves along when the issue it comes from gets a plan.
-    const tasks = this.all<Task>("tasks").map((t) => ({ ...t, plan: planOf.get(t.from ?? "") ?? t.plan }));
+    const tasks = saved.map((t) => ({
+      ...t,
+      plan: planOf.get(t.from ?? "") ?? t.plan,
+      after: t.after ?? afterIn(t, (k) => planOf.has(k)),
+    }));
     const questions = this.all<Question>("questions", 200);
     const open = new Set(items.filter((i) => (i.type === "issue" ? i.open : i.state === "open")).map((i) => i.key));
     for (const t of tasks) if (t.state !== "done") open.add(`task:${t.id}`);
@@ -337,6 +350,7 @@ export class Store {
       team,
       reviewers: usual,
       tasks,
+      orders: this.orders().filter((o) => open.has(o.first) || open.has(o.next)),
       // What is still open needs its history: who gave an issue back, and who was asked for a review already.
       runs,
       questions,
@@ -399,17 +413,71 @@ export class Store {
   }
 
   /* To-dos outside GitHub */
-  addTask(t: Pick<Task, "title" | "why" | "detail" | "who" | "kind" | "plan" | "from" | "gates" | "message" | "origin" | "run">): Task {
+  addTask(
+    t: Pick<Task, "title" | "why" | "detail" | "who" | "kind" | "plan" | "from" | "gates" | "after" | "message" | "origin" | "run">,
+  ): Task {
     const full: Task = { ...t, id: id("t"), state: "todo", created: now(), updated: now() };
     this.put("tasks", full);
     this.changed();
     return full;
   }
-  updateTask(i: string, p: Partial<Pick<Task, "title" | "why" | "detail" | "message" | "state" | "gates">>): Task {
+  getTask = (i: string) => this.one<Task>("tasks", i);
+  updateTask(i: string, p: Partial<Pick<Task, "title" | "why" | "detail" | "message" | "state" | "gates" | "after">>): Task {
     const t = { ...this.one<Task>("tasks", i), ...p, updated: now() };
     this.put("tasks", t);
     this.changed();
     return t;
+  }
+
+  /* Which pull request goes first */
+  private allOrders = () => this.all<MergeOrder>("orders");
+  orders = () => this.allOrders().filter((o) => !o.withdrawn);
+  /**
+   * An agent says in which order pull requests go in, one pair after the other. All of it is saved or nothing. The agents on
+   * both usually say it. When one of them says that it has to be so, the other can't make it a suggestion by not knowing why.
+   */
+  putOrders(pairs: (readonly [first: Key, next: Key])[], why: string, must: boolean, run: string | null): MergeOrder[] {
+    const all = this.allOrders();
+    const saved = pairs.map(([first, next]): MergeOrder => {
+      const old = all.find((o) => o.first === first && o.next === next);
+      const runs = old?.withdrawn ? [] : (old?.runs ?? []);
+      const known = old?.must && !must && runs.some((r) => r !== run);
+      return {
+        id: id("m"),
+        created: now(),
+        ...old,
+        ...(known ? { why: old.why, must: true } : { why, must }),
+        first,
+        next,
+        runs: [...new Set([...runs, ...(run ? [run] : [])])],
+        withdrawn: undefined,
+        updated: now(),
+      };
+    });
+    this.db.transaction(() => {
+      for (const o of saved) this.put("orders", o);
+    })();
+    this.changed();
+    return saved;
+  }
+  /** The user goes their own way, or follows it again. */
+  ignoreOrder(i: string, ignored: boolean): MergeOrder {
+    const old = this.one<MergeOrder>("orders", i);
+    if (!ignored && this.model().leads(old.next, old.first))
+      throw new Conflict(`${old.next} is meant to go before ${old.first} now, so both can’t count. Ignore that order first.`);
+    const o = { ...old, ignored, updated: now() };
+    this.put("orders", o);
+    this.changed();
+    return o;
+  }
+  /** An agent takes orders back. What the user said about them stays. */
+  dropOrders(list: MergeOrder[]) {
+    this.db.transaction(() => {
+      for (const o of list)
+        if (o.ignored) this.put("orders", { ...o, withdrawn: true, updated: now() } as MergeOrder);
+        else this.db.query("DELETE FROM orders WHERE id=?").run(o.id);
+    })();
+    this.changed();
   }
 
   /* Runs */
@@ -449,7 +517,7 @@ export class Store {
   updateRun(i: string, p: Partial<Run>): Run {
     const was = this.getRun(i);
     // The looks for its thread are over, and so is what they waited for.
-    const found = p.thread && !was.thread ? { tried: null, tries: 0, notBefore: null } : {};
+    const found = p.thread && !was.thread ? { tried: null, tries: 0, notBefore: null, was: undefined } : {};
     const r = { ...was, ...found, ...p, updated: now() };
     if (r.state !== "working") r.waiting = false;
     this.db.transaction(() => {
@@ -469,12 +537,19 @@ export class Store {
    * better. False: nobody wants it any more.
    */
   attempt(i: string, asks?: boolean, previous?: string, observed: Observation = {}): boolean {
+    // The user can ignore an order after a poll has handed out what it led to.
+    if (!previous) this.withdrawWakes();
     // Another poll may have handed out the same job. Only the dispatcher that advances its attempt can send it.
     const tried = new Date(Math.max(Date.now(), previous ? Date.parse(previous) + 1 : 0)).toISOString();
     const x = this.outbox().find((o) => o.id === i);
     if (x) {
       if (x.tried !== previous) return false;
       const { notBefore: _, ...rest } = x;
+      // Sent again, because it hadn't arrived. So a report since then was about something else, and the round is still to come.
+      if (previous && x.type === "wake") {
+        this.uncheck(x);
+        if (this.getRun(x.run).state === "watching") this.updateRun(x.run, { state: "working" });
+      }
       this.put("outbox", { ...rest, tried, tries: (x.tries ?? 0) + 1, asks, threadRun: observed.threadRun } as Outgoing);
       return true;
     }
@@ -515,6 +590,7 @@ export class Store {
     const what = x.type === "say" ? "your answer" : "the last message";
     this.db.transaction(() => {
       this.sent(i);
+      this.uncheck(x);
       this.addNote({
         run: x.run,
         on: this.getRun(x.run).on,
@@ -530,6 +606,7 @@ export class Store {
     const r = this.getRun(x.run);
     this.db.transaction(() => {
       this.sent(i);
+      this.uncheck(x);
       if (r.state === "working" || r.state === "question") this.updateRun(r.id, { state: "failed", error, seen: false });
       else this.addNote({ run: r.id, on: r.on, kind: "warning", text: error });
     })();
@@ -672,8 +749,15 @@ export class Store {
     const r = this.getRun(i);
     const on = !!r.follow && !p.failed && !p.finished;
     const ended = now();
+    // A round that Naydra hasn't begun to send is still to come, so this report is about something else.
+    const ahead = this.outbox().some((x) => x.run === i && x.type === "wake" && !x.tried);
+    // It was woken because these went in first, and now it's done with that.
+    const landed = p.failed || ahead ? [] : (r.follow?.landed ?? []);
+    if (landed.length)
+      for (const o of this.orders())
+        if (o.next === r.pr && landed.includes(o.first) && !o.checked) this.put("orders", { ...o, checked: ended } as MergeOrder);
     const done = this.updateRun(i, {
-      state: p.failed ? "failed" : on ? "watching" : "reported",
+      state: p.failed ? "failed" : !on ? "reported" : ahead ? "working" : "watching",
       summary: p.summary,
       error: p.failed ? p.summary : null,
       links: p.links ?? r.links,
@@ -703,9 +787,47 @@ export class Store {
         follow,
         woken: now(),
         reviewRound: undefined,
-        ...(started ? { state: "working" as const } : { state: "queued" as const, brief: text }),
+        ...(started ? { state: "working" as const } : { state: "queued" as const, brief: text, was: { brief: r.brief, follow: r.follow } }),
       });
     })();
+  }
+  /** What a wake says went in first, and the agent didn't know before. */
+  private told = (r: Run, was?: Follow | null) => (r.follow?.landed ?? []).filter((k) => !was?.landed?.includes(k));
+  /**
+   * The user can ignore an order, and an agent can take it back, before Naydra begins to send what it led to. Then nothing
+   * went in "first". The agent goes back to how it was, and whatever else is new makes another round.
+   */
+  withdrawWakes() {
+    const wakes = this.outbox().flatMap((x) =>
+      x.type === "wake" && !x.tried && x.was ? [{ r: this.getRun(x.run), was: { follow: x.was }, x }] : [],
+    );
+    const launches = this.activeRuns().flatMap((r) =>
+      r.state === "queued" && !r.thread && !r.tried && r.was ? [{ r, was: r.was, x: undefined }] : [],
+    );
+    const list = [...wakes, ...launches].filter(
+      ({ r, was }) => ["queued", "working", "watching"].includes(r.state) && this.told(r, was.follow).length,
+    );
+    if (!list.length) return;
+    const m = this.model();
+    for (const { r, was, x } of list) {
+      const p = r.pr ? m.pull(r.pr) : undefined;
+      const landed = p && m.turn(p).landed.map((q) => q.key);
+      if (!landed || this.told(r, was.follow).every((k) => landed.includes(k))) continue;
+      this.db.transaction(() => {
+        if (x) this.sent(x.id);
+        const follow = was.follow && { ...was.follow, nudge: r.follow?.nudge ?? was.follow.nudge };
+        this.updateRun(r.id, { ...was, state: "watching", follow, was: undefined });
+      })();
+    }
+  }
+  /** This wake never arrived, so a report since then can't have been about what it says went in first. */
+  private uncheck(x: Outgoing) {
+    if (x.type !== "wake" || !x.tried) return;
+    const r = this.getRun(x.run);
+    const told = this.told(r, x.was);
+    for (const o of this.orders())
+      if (o.next === r.pr && told.includes(o.first) && o.checked && o.checked >= x.tried)
+        this.put("orders", { ...o, checked: undefined } as MergeOrder);
   }
   /** The agent was busy with something else, or it didn't work and is worth another try. */
   notNow(o: string, at = Date.now(), error?: string) {
@@ -713,6 +835,7 @@ export class Store {
     // Dropped while Naydra had it. The jobs behind it still have to be done.
     if (!x) return;
     this.sent(o);
+    this.uncheck(x);
     if (x.type === "assign" || x.type === "settle") {
       if (error && x.type === "settle") console.warn("settle:", error);
       // Settling can wait for as long as T3 Code is down: a thread that is gone doesn't come back here.

@@ -130,6 +130,8 @@ export interface Pull extends Base {
   outside: boolean;
   talk: Talk[];
   requested: string[];
+  /** A whole team was asked for a review. Lines doesn't know who that is. */
+  askedTeam?: boolean;
   reviews: Review[];
   /** Open review threads started by people. CodeRabbit's are in `rabbit`. */
   threads: number;
@@ -152,12 +154,35 @@ export interface Task {
   from: Key | null;
   /** What can't move until this is done. */
   gates: Key[];
+  /** What has to be merged or closed before this can be done. Without it, Lines looks for it in the text. */
+  after?: Key[];
   /** Text ready to send. */
   message: string | null;
   state: "todo" | "asked" | "done";
   /** "agent" when one wrote it. */
   origin: "agent" | "you" | "import";
   run: string | null;
+  created: string;
+  updated: string;
+}
+
+/** Two pull requests that should be merged one after the other. GitHub has no place for that, so agents tell Lines. */
+export interface MergeOrder {
+  id: string;
+  first: Key;
+  next: Key;
+  /** Goes on after "… goes first because". */
+  why: string;
+  /** Something breaks the other way round. Otherwise it's only the better order. */
+  must: boolean;
+  /** The runs that said so. */
+  runs: string[];
+  /** The user doesn't want to follow it. */
+  ignored?: boolean;
+  /** The agents took back an order that the user ignores. Kept, so that it's still ignored if one of them says it again. */
+  withdrawn?: boolean;
+  /** The first is merged, and the agent on the next one has checked that it still fits. */
+  checked?: string;
   created: string;
   updated: string;
 }
@@ -189,6 +214,8 @@ export interface Follow {
   nudge: string | null;
   /** The reviewer knows that the author asked for another look. GitHub doesn't say when they asked. */
   asked?: boolean;
+  /** Pull requests that had to be merged before this one, and the agent knows that they are. */
+  landed?: Key[];
   rounds: number;
 }
 
@@ -200,6 +227,8 @@ export interface Run {
   brief: string;
   state: RunState;
   notBefore: string | null;
+  /** For one that starts with a wake: how it was before, in case that is taken back before Naydra starts it. */
+  was?: { brief: string; follow: Follow | null };
   /** T3 Code thread. */
   thread: string | null;
   /** Opens the thread in T3 Code. */
@@ -286,6 +315,8 @@ export interface World {
   /** Who has reviewed in each repo lately, most often first. */
   reviewers: Record<string, string[]>;
   tasks: Task[];
+  /** Which pull request goes before which. A copy that a browser saved earlier doesn't have it. */
+  orders?: MergeOrder[];
   runs: Run[];
   questions: Question[];
   notes: Note[];

@@ -68,6 +68,9 @@ export function news(m: Model, p: Pull, f: Follow): string[] {
   if (f.nudge) out.push("Another agent of mine reviewed it. Its comments carry my name");
   if (p.checks === "FAILURE" && p.head !== f.failed) out.push(`Checks fail on ${p.head ? short(p.head) : "the last commit"}`);
   if (p.conflicts && p.head !== f.clash) out.push("It has conflicts with its base branch");
+  // Without a conflict too: two migrations with the same number only clash when somebody looks.
+  for (const k of m.news(p, f))
+    out.push(`${k} was merged, and this one was meant to go in after it. Merge the base branch and check that both still fit together`);
   return out;
 }
 
@@ -165,6 +168,8 @@ export function followTick(store: Store, at = Date.now()) {
       store.updateRun(r.id, { state: "reported", follow: null, summary: `It was ${how} before Naydra could start, so no agent went out.` });
   }
 
+  store.withdrawWakes();
+
   for (const r of store.runs()) {
     if (r.kind !== "ask-review" || !(r.state === "working" || (r.state === "failed" && r.unsure))) continue;
     // GitHub's own list settles it, whatever Naydra could or couldn't say.
@@ -235,6 +240,7 @@ export function followTick(store: Store, at = Date.now()) {
         failed: p.checks === "FAILURE" ? p.head : f.failed,
         clash: p.conflicts ? p.head : f.clash,
         nudge: null,
+        landed: [...new Set([...(f.landed ?? []), ...m.news(p, f)])],
         asked: m.askedAgain(p),
         rounds: f.rounds + 1,
       },

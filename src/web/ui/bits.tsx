@@ -1,8 +1,8 @@
 /** Small pieces every view uses. A solid sign is an action, a ring is a plan, a stop is an issue, a capsule is a PR. */
 import { AnimatePresence, type HTMLMotionProps, motion } from "motion/react";
 import { type CSSProperties, lazy, type ReactNode, type Ref, Suspense, useEffect, useState } from "react";
-import { AGENT, type Duty, doing, plural, refText } from "../../shared/logic";
-import type { Action, Key, Plan, Pull, Rabbit, Run } from "../../shared/types";
+import { AGENT, type Duty, doing, listed, plural, refText } from "../../shared/logic";
+import type { Action, Key, Plan, Pull, Rabbit, Run, Task } from "../../shared/types";
 import { github, select, send, set, toast, toPlan, useModel, useUI } from "../state";
 import { sparksFrom } from "./effects";
 import { Icon } from "./icons";
@@ -270,6 +270,54 @@ export function Chain({ k, weight = 0 }: { k: Key; weight?: number }) {
   );
 }
 
+/**
+ * What comes before and after a merge, on the row of the pull request: things to do by hand and other merges, in one line.
+ * And the other way round, what may be merged after a to-do. They are one job, so none is shown without the others.
+ */
+function Order({ k }: { k: Key }) {
+  const m = useModel();
+  const p = m.pull(k);
+  const t = m.task(k);
+  const l: [string, Key][] = [];
+  // Further down the line. The panel has all of it.
+  let later = 0;
+  if (p) {
+    const { before, after, next } = m.steps(p);
+    later = after.length - next.length;
+    // Only the better order: without it the merge would have to wait, and this row would be further down.
+    for (const x of before) l.push([m.task(x) ? "First, by hand" : m.between(x, p.key)?.must ? "First merge" : "Better first", x]);
+    for (const x of next) l.push([m.task(x) ? "Then, by hand" : "Then merge", x]);
+  } else if (t)
+    for (const g of m.order(t).next) {
+      const q = m.pull(g);
+      // Everything else is ready, so this is all that holds it up.
+      const last = !!q && m.need(q)?.act === "wait" && !m.held(q).length;
+      l.push([!q ? "Opens the way to" : last ? "Then you can merge" : "Has to come before merging", g]);
+    }
+  if (!l.length) return null;
+  return (
+    <div className={cx("order", l.every(([, x]) => m.pull(x)) && "pulls")}>
+      {l.slice(0, 3).map(([rel, x]) => (
+        <Go key={x} k={x}>
+          <Mark k={x} />
+          <span>
+            <small>{m.pull(x) ? `${rel} ${refText(x)}` : rel}</small> {m.title(x)}
+          </span>
+        </Go>
+      ))}
+      {l.length > 3 && <span className="soft">and {l.length - 3 + later} more</span>}
+      {l.length <= 3 && later > 0 && <span className="soft">{later} more after that</span>}
+    </div>
+  );
+}
+/** Marks a to-do as done, wherever it's shown. */
+export async function finish(t: Task, el: Element) {
+  const sparks = sparksFrom(el, "--decide");
+  if (!(await send(`tasks/${t.id}`, { state: "done" }))) return;
+  sparks();
+  toast("Done. Update the issue too, so the others know.");
+}
+
 /** One plan as a line of stops. `max` shortens the done part into one bar. */
 export function Strip({ id, max }: { id: string; max?: number }) {
   const m = useModel();
@@ -302,7 +350,14 @@ export function Mark({ k }: { k: Key }) {
   );
 }
 export function Glyph({ k, m }: { k: Key; m: ReturnType<typeof useModel> }) {
-  if (k.startsWith("task:")) return <path d="M14 4l10 10-10 10L4 14z" fill="url(#g-decide)" />;
+  if (k.startsWith("task:")) {
+    // Solid is something to do. One that waits for a merge is only an outline.
+    const t = m.task(k);
+    const act = t ? m.taskAct(t) : "hand";
+    if (act === "wait")
+      return <path d="M14 5.500l8.500 8.500-8.500 8.500L5.500 14z" fill="var(--panel)" stroke="var(--decide)" strokeWidth="3" />;
+    return <path d="M14 4l10 10-10 10L4 14z" fill={act === "done" ? "var(--stream)" : "url(#g-decide)"} />;
+  }
   const c = `var(--${m.plans.get(m.planOf(k) ?? "")?.color ?? "stream"})`;
   // A ring is a plan, and this issue is the whole plan.
   if (m.openRoot(k))
@@ -329,16 +384,22 @@ export function Glyph({ k, m }: { k: Key; m: ReturnType<typeof useModel> }) {
     );
   const s = m.state(i);
   return (
-    <circle
-      cx="14"
-      cy="14"
-      r={s === "blocked" ? 6 : 8}
-      fill={s === "done" ? c : s === "pr" ? "var(--ink)" : "var(--panel)"}
-      stroke={s === "blocked" ? "var(--stream)" : c}
-      strokeWidth={s === "blocked" ? 3 : 4}
-    />
+    <>
+      <circle
+        cx="14"
+        cy="14"
+        r={s === "blocked" ? 6 : 8}
+        fill={s === "done" ? c : s === "pr" ? "var(--ink)" : "var(--panel)"}
+        stroke={s === "blocked" ? "var(--stream)" : c}
+        strokeWidth={s === "blocked" ? 3 : 4}
+      />
+      {s === "taken" && <Half />}
+    </>
   );
 }
+
+/** Half full: somebody else has started. */
+export const Half = () => <path d="M14 7a7 7 0 0 1 0 14z" fill="var(--ink)" />;
 
 /* CodeRabbit */
 export function useNow(every = 1000) {
@@ -448,6 +509,7 @@ export function Row({ d, min, side, ref }: { d: Duty; min?: boolean; side?: Reac
   const m = useModel();
   const on = useUI((s) => s.sel === d.key);
   const p = m.pull(d.key);
+  const t = m.task(d.key);
   const run = m.agentsOn(d.key)[0];
   const answering = d.act === "agent" ? (m.run(d.key) ?? run) : undefined;
   // A question says itself who asks, and in the row of its own run nobody else does.
@@ -481,7 +543,9 @@ export function Row({ d, min, side, ref }: { d: Duty; min?: boolean; side?: Reac
             {!min && p?.lines ? `, ${p.lines.toLocaleString("en")} lines` : ""}
           </span>
         </div>
-        {!min && <Chain k={d.key} weight={d.weight} />}
+        {/* What waits on a to-do is named below. The number is for what comes on top of that. */}
+        {!min && <Chain k={d.key} weight={t && m.order(t).next.length >= d.weight ? 0 : d.weight} />}
+        {!min && <Order k={d.key} />}
         {!min && d.act === "ask" && p && <AskReview p={p} max={3} />}
         {!min && d.act === "decide" && m.issue(d.key) && <GaveBack k={d.key} />}
         {!min && answering && m.needsAnswer(answering) && (
@@ -549,21 +613,41 @@ export const Mini = ({ k, act, children }: { k: Key; act?: Action; children?: Re
     </Go>
   );
 };
-export function HandOff({ k, label = "Hand to an agent", quiet }: { k: Key; label?: string; quiet?: boolean }) {
+export function HandOff({ k, label = "Hand to an agent" }: { k: Key; label?: string }) {
+  const m = useModel();
+  const i = m.issue(k);
+  // It belongs to somebody else, so this isn't what one should do first. The dialog asks before it goes on.
+  const taken = !!i && m.state(i) === "taken";
   return (
     <button
       type="button"
-      className={cx("btn", !quiet && "p a-agent")}
+      className={cx("btn", !taken && "p a-agent")}
       onClick={(e) => {
         e.stopPropagation();
         set({ compose: { key: k, kind: k.startsWith("task:") ? "prepare" : "work" } });
       }}
     >
       <Icon n="agent" />
-      {label}
+      {taken ? "Take it over…" : label}
     </button>
   );
 }
+/** Sends an agent to read somebody's pull request. */
+export const HaveReviewed = ({ k }: { k: Key }) => (
+  <button
+    type="button"
+    className="btn"
+    onClick={(e) => {
+      e.stopPropagation();
+      set({ compose: { key: k, kind: "review" } });
+    }}
+  >
+    <Icon n="agent" />
+    Review
+  </button>
+);
+/** Who is on an issue that isn't the user's. */
+export const onIt = (who: string[]) => `${listed(who)} ${who.length === 1 ? "is" : "are"} on it`;
 export const Section = ({
   title,
   side,
