@@ -15,6 +15,7 @@ GitHub ──read──▶ Lines (a container) ◀── you, on the Mac and iPh
 ```
 
 - **Server** (`src/server`): Bun and SQLite. Reads GitHub every minute and never writes to it. Each server and its database are about one organization. It asks each repo for its latest changes and only reads those in full, about 400 of the 5,000 points an hour that GitHub allows. Webhooks make it look at once, at most every 10 seconds.
+- **Whose is what**: the store (`src/server/store.ts`) has what everybody shares. Runs, questions, notes and the box belong to one person, and only that person's `Person` gets to them (`src/server/person.ts`).
 - **Rules** (`src/shared/logic.ts`): what needs whom, what blocks what. The page, the widgets and the MCP server all use this one file.
 - **Page** (`src/web`): React.
 - **Dispatcher** (`src/dispatcher`): runs on the box, the machine with your agents, and only connects outward. It starts T3 Code threads, passes your answers on, posts CodeRabbit's `review` and `resume` commands, asks people for the reviews you pick, asks them to look again when an agent has made the changes they wanted, and assigns you the issues that you hand over. It does nothing else on GitHub by itself.
@@ -46,7 +47,7 @@ Lines has a GitHub App of its own (`src/server/github-app.ts`). An owner of the 
 | Cloudflare Access | Access signs each request, and Lines checks that (`ACCESS_TEAM_DOMAIN`, `ACCESS_AUD`)                            |
 | nothing           | with a code from the log, once. It works for 30 days. `docker compose exec lines bun run code` makes another one |
 
-Everybody who gets in sees the same dashboard, because Lines is for one person for now.
+Everybody who gets in sees the same dashboard, because Lines is for one person for now. Inside, everything personal belongs to an account already (`src/server/person.ts`), and there is one: `LINES_ME`, or whoever set Lines up.
 
 ## Agents that stay with a pull request
 
@@ -125,7 +126,7 @@ Two pull requests can both be approved and free of conflicts with `main`, and st
 - After the first merge, the agent that watches the second is woken to merge `main` and check that both still fit, even if GitHub sees no conflict: two migrations with the same number are none. Until it's done, the second isn't on your list. Without an agent it is, with a word of caution.
 - "Ignore" in the panel switches an order off, and no agent can switch it on again. "Follow it" does.
 - The check after the first merge counts as done when that agent has reported. A newer commit alone doesn't say that anybody looked.
-- An order that would go in a circle, with to-dos in between or not, is refused, and the agent hears what Lines knows already. It can take an order back with the rule `none`. GitHub can still close a circle, when a pull request is opened again. Then nothing in it waits, and the pull requests say "Decide the order".
+- An order that would go in a circle, with to-dos in between or not, is refused, and the agent hears what Lines knows already. It can take an order back with the rule `none`. A `must` goes no other way: `better` doesn't soften it, whoever says it. GitHub can still close a circle, when a pull request is opened again. Then nothing in it waits, and the pull requests say "Decide the order".
 - When a report only writes about an order, Lines answers with a request to set it.
 - It's about pull requests only. For issues there is "blocked by" on GitHub.
 

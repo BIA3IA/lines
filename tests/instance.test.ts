@@ -1,7 +1,7 @@
 /** One Lines for any organization: what it takes to start, and what it says about where it is. */
 import { Database } from "bun:sqlite";
 import { afterAll, describe, expect, spyOn, test } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "../src/server/app";
@@ -12,7 +12,7 @@ import { Store } from "../src/server/store";
 import { doing } from "../src/shared/logic";
 import { atStart, finder, MACHINE, Org, orgOf } from "../src/shared/org";
 import type { Pull, Run } from "../src/shared/types";
-import { issue, ORG, pull, SETTINGS } from "./helpers";
+import { issue, ORG, pull, SETTINGS, signedIn } from "./helpers";
 
 const dir = mkdtempSync(join(tmpdir(), "lines-"));
 const log = spyOn(console, "log").mockImplementation(() => {});
@@ -49,7 +49,7 @@ describe("a new database", () => {
     expect(() => new Store(path, { org: "Acme" })).toThrow("LINES_ME is not set");
     new Store(path, SETTINGS).db.close();
     const again = new Store(path);
-    expect([again.org.name, again.me]).toEqual(["Acme", "me"]);
+    expect([again.org.name, again.first.login]).toEqual(["Acme", "me"]);
     expect(readdirSync(dir).filter((f) => f.includes(".v"))).toEqual([]);
   });
   test("stays with its organization", () => {
@@ -70,22 +70,28 @@ describe("a new database", () => {
   });
 });
 
+/** What was saved next to it. */
+const copies = (path: string) =>
+  readdirSync(dir)
+    .map((f) => join(dir, f))
+    .filter((f) => f.startsWith(`${path}.v`))
+    .sort();
+
 describe("a database from before", () => {
   test("goes on without a new setting, and keeps the names it had", () => {
     const path = old([issue("webeep-sync#1"), issue("web#1"), issue("something-new#1"), issue("polinetwork-cd#1")]);
     const s = new Store(path);
-    const w = s.world();
+    const w = s.first.world();
     expect(w).toMatchObject({ org: "PoliNetworkOrg", me: "toto04", box: "Naydra" });
     expect(w.plans.map((p) => p.name)).toEqual(["WeBeep Sync", "Website", "Infrastructure", "Everything else"]);
     expect(s.get("fullAt")).toBe("2026-01-01T00:00:00Z");
-    expect(version(path)).toBe(1);
+    expect(version(path)).toBe(2);
   });
   test("is copied first, and only once", () => {
     const path = old([issue("web#1")]);
     new Store(path).db.close();
     new Store(path).db.close();
-    const copies = readdirSync(dir).filter((f) => join(dir, f).startsWith(`${path}.v`));
-    expect(copies).toEqual([`${path.slice(dir.length + 1)}.v0`]);
+    expect(copies(path)).toEqual([`${path}.v0`]);
     const copy = new Database(`${path}.v0`);
     expect(copy.query("SELECT key FROM gh").all()).toEqual([{ key: "web#1" }]);
     expect(copy.query("SELECT v FROM kv WHERE k='org'").all()).toEqual([]);
@@ -97,10 +103,21 @@ describe("a database from before", () => {
     Bun.write(`${path}.v0`, "precious");
     new Store(path).db.close();
     expect(readFileSync(`${path}.v0`, "utf8")).toBe("precious");
-    expect(readdirSync(dir).filter((f) => join(dir, f).startsWith(`${path}.v0-`))).toHaveLength(1);
+    expect(copies(path)).toEqual([`${path}.v0`, expect.stringContaining(`${path}.v0-`)]);
+  });
+  test("is copied for its owner alone, also when the process isn't strict about that", () => {
+    const usual = process.umask(0o022);
+    try {
+      const path = old();
+      new Store(path).db.close();
+      expect(statSync(`${path}.v0`).mode & 0o777).toBe(0o600);
+      expect(process.umask()).toBe(0o022);
+    } finally {
+      process.umask(usual);
+    }
   });
   test("of another organization gets none of those names", () => {
-    const w = new Store(old([issue("web#1")]), SETTINGS).world();
+    const w = new Store(old([issue("web#1")]), SETTINGS).first.world();
     expect(w).toMatchObject({ org: "Acme", me: "me", box: MACHINE });
     expect(w.plans.map((p) => p.id)).toEqual(["repo:web"]);
   });
@@ -115,7 +132,7 @@ describe("a database from before", () => {
     };
     const path = from("PoliNetworkOrg");
     expect(() => new Store(path, { org: "Umbrella", me: "me" })).toThrow("This database is about polinetworkorg");
-    expect([version(path), existsSync(`${path}.v0`)]).toEqual([0, false]);
+    expect([version(path), copies(path)]).toEqual([0, []]);
     expect(new Store(path).org.name).toBe("PoliNetworkOrg");
     expect(() => new Store(from("Acme"))).toThrow("This database is about acme");
     expect(new Store(from("Acme"), SETTINGS).org.name).toBe("Acme");
@@ -128,7 +145,7 @@ describe("a database from before", () => {
     db.close();
     expect(() => new Store(path)).toThrow();
     expect(version(path)).toBe(0);
-    expect(existsSync(`${path}.v0`)).toBe(false);
+    expect(copies(path)).toEqual([]);
   });
   test("from a newer Lines is left alone", () => {
     const path = old();
@@ -213,7 +230,7 @@ describe("CodeRabbit", () => {
   const lines = (...raws: Raw[]) => {
     const s = new Store(":memory:", SETTINGS);
     s.saveRaw(raws);
-    return s.model();
+    return s.first.model();
   };
   test("isn't spoken of where nobody uses it", () => {
     const m = lines(pull("web#1"), pull("web#2", { author: "anna" }));
@@ -246,39 +263,47 @@ describe("CodeRabbit", () => {
 
 describe("the machine with the agents", () => {
   const serve = (s: Store) =>
-    createApp({ store: s, auth: async () => "agent", poke: () => {}, look: async () => {}, dist: "/no", webhookSecret: "", pollMs: 1 });
+    createApp({
+      store: s,
+      auth: signedIn(s, () => "agent"),
+      poke: () => {},
+      look: async () => {},
+      dist: "/no",
+      webhookSecret: "",
+      pollMs: 1,
+    });
   const poll = async (s: Store, q: string) =>
     (await serve(s)(new Request(`http://x/api/dispatch/poll?v=5${q}`))).json() as Promise<{ org: string }>;
   test("says its name, and the user's own name for it wins", async () => {
     const s = new Store(":memory:", SETTINGS);
-    expect(s.box).toBe(MACHINE);
+    expect(s.first.box).toBe(MACHINE);
     expect((await poll(s, "")).org).toBe("Acme");
-    expect(s.box).toBe(MACHINE);
+    expect(s.first.box).toBe(MACHINE);
     await poll(s, "&host=anna-mini");
-    expect(s.box).toBe("anna-mini");
+    expect(s.first.box).toBe("anna-mini");
     await poll(s, "&host=something-else");
-    expect(s.box).toBe("anna-mini");
+    expect(s.first.box).toBe("anna-mini");
     await poll(s, "&name=Big%20Box");
-    expect(s.box).toBe("Big Box");
+    expect(s.first.box).toBe("Big Box");
     await poll(s, "&name=%3Cb%3E");
-    expect(s.box).toBe("Big Box");
+    expect(s.first.box).toBe("Big Box");
   });
   test("a new name is news for open pages, the same one isn't", async () => {
     const s = new Store(":memory:", SETTINGS);
-    s.heard("5");
+    s.first.heard("5");
     let told = 0;
-    s.onNews(() => told++);
-    s.heard("5", Date.now(), { name: "Box" });
+    s.first.onNews(() => told++);
+    s.first.heard("5", Date.now(), { name: "Box" });
     expect(told).toBe(1);
-    s.heard("5", Date.now(), { name: "Box" });
+    s.first.heard("5", Date.now(), { name: "Box" });
     expect(told).toBe(1);
   });
   test("is in what the page says", () => {
     const s = new Store(":memory:", SETTINGS);
     s.saveRaw([issue("web#1")]);
-    const r = s.addRun({ kind: "work", on: "web#1", title: "x", brief: "x" });
-    expect(doing(r, s.box).text).toBe("Agent waits for your machine");
-    expect([atStart(s.box), atStart("anna-mini")]).toEqual(["Your machine", "anna-mini"]);
+    const r = s.first.addRun({ kind: "work", on: "web#1", title: "x", brief: "x" });
+    expect(doing(r, s.first.box).text).toBe("Agent waits for your machine");
+    expect([atStart(s.first.box), atStart("anna-mini")]).toEqual(["Your machine", "anna-mini"]);
   });
 });
 
@@ -291,6 +316,6 @@ test("no organization, person or machine is named outside the upgrade", async ()
   // The brief is what agents read, so it says where things are.
   const s = new Store(":memory:", SETTINGS);
   s.saveRaw([issue("web#1")]);
-  const r = s.addRun({ kind: "work", on: "web#1", title: "x", brief: s.model().brief("work", "web#1") });
-  expect(fullBrief(s.model(), r)).toContain("https://github.com/Acme/web/issues/1");
+  const r = s.first.addRun({ kind: "work", on: "web#1", title: "x", brief: s.first.model().brief("work", "web#1") });
+  expect(fullBrief(s.first.model(), r)).toContain("https://github.com/Acme/web/issues/1");
 });

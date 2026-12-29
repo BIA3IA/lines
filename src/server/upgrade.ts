@@ -3,12 +3,13 @@
  * first one that is missing, a copy of the file is saved next to it, and either all steps work or none.
  */
 import type { Database } from "bun:sqlite";
-import { existsSync, rmSync } from "node:fs";
+import { existsSync, renameSync, rmSync } from "node:fs";
 import type { Layout } from "./layout";
 
 /** What the settings say. The upgrade only fills in what they leave out. */
 export interface Hints {
   org: string;
+  me: string;
 }
 type Step = (db: Database, h: Hints) => void;
 
@@ -80,23 +81,73 @@ function ownersIn(db: Database): Set<string> {
   return out;
 }
 
-/** Only ever add to the end. */
-const STEPS: Step[] = [names];
+/**
+ * Until version 2, all of it was one person's, and nothing said whose. Now they are the first account, and everything goes to
+ * them: runs, questions, notes, the queue, their own notes, when they were here, and the box.
+ */
+const owners: Step = (db, h) => {
+  // The tables that were missing have just been created as they should be.
+  const old = (table: string) => !db.query("SELECT 1 FROM pragma_table_info(?) WHERE name='owner'").get(table);
+  const kv = (k: string) => (db.query("SELECT v FROM kv WHERE k=?").get(k) as { v: string } | null)?.v ?? null;
+  const docs = ["runs", "questions", "notes", "outbox"].filter(old);
+  const own = old("mine");
+  const login = h.me || kv("me");
+  if (!login && [...docs, ...(own ? ["mine"] : [])].some((t) => db.query(`SELECT 1 FROM ${t} LIMIT 1`).get()))
+    throw new Error("LINES_ME is not set. It's your GitHub login: everything in this database becomes that person's.");
+  const id = `u${crypto.randomUUID().replaceAll("-", "").slice(0, 10)}`;
+  // SQLite can't add a column that must have a value. The order of the rows decides between two from the same millisecond.
+  for (const t of docs) {
+    db.run(`CREATE TABLE new_${t}(id TEXT PRIMARY KEY, owner TEXT NOT NULL, created TEXT NOT NULL, json TEXT NOT NULL)`);
+    db.query(`INSERT INTO new_${t}(rowid,id,owner,created,json) SELECT rowid,id,?,created,json FROM ${t} ORDER BY rowid`).run(id);
+    db.run(`DROP TABLE ${t}`);
+    db.run(`ALTER TABLE new_${t} RENAME TO ${t}`);
+  }
+  if (own) {
+    db.run("CREATE TABLE new_mine(owner TEXT NOT NULL, key TEXT NOT NULL, text TEXT NOT NULL, PRIMARY KEY(owner, key))");
+    db.query("INSERT INTO new_mine(owner,key,text) SELECT ?,key,text FROM mine ORDER BY rowid").run(id);
+    db.run("DROP TABLE mine");
+    db.run("ALTER TABLE new_mine RENAME TO mine");
+  }
+  // Without a login, only the setup has been here so far, and whoever finishes it gets the first account.
+  if (!login) return;
+  db.query("INSERT INTO users(id,login,admin,created,lastSeen,awaySince) VALUES(?,?,1,?,?,?)").run(
+    id,
+    login,
+    new Date().toISOString(),
+    kv("lastSeen"),
+    kv("awaySince"),
+  );
+  db.query("INSERT INTO boxes(owner,name,version,at) VALUES(?,?,?,?)").run(id, kv("box"), kv("dispatcherV"), kv("dispatcherAt"));
+  db.run("DELETE FROM kv WHERE k IN ('lastSeen','awaySince','box','dispatcherV','dispatcherAt')");
+};
 
-/** Saves the copy, if there is something to save. */
-function prepare(db: Database, path: string): { from: number; copy: string | null } {
+/** Only ever add to the end. */
+const STEPS: Step[] = [names, owners];
+
+/** The step this file is at. A new one has everything already. */
+function stepOf(db: Database, path: string): number {
   const at = version(db);
   if (at > STEPS.length)
     throw new Error(
       `${path} was last used by a newer Lines (its version is ${at}, this Lines knows ${STEPS.length}). Start the newer one again, or put back the copy that was saved next to it before the update.`,
     );
-  // A new database has everything already.
-  if (!isUsed(db)) return { from: STEPS.length, copy: null };
-  if (at === STEPS.length || path === ":memory:") return { from: at, copy: null };
-  const name = `${path}.v${at}`;
-  const copy = existsSync(name) ? `${name}-${Date.now()}` : name;
-  db.query("VACUUM INTO ?").run(copy);
-  return { from: at, copy };
+  return isUsed(db) ? at : STEPS.length;
+}
+
+/** Saves the file as it is now, under a name that nobody else has. Only its owner may read it: the keys of the GitHub App are in it. */
+function save(db: Database, path: string, at: number): string {
+  const copy = `${path}.v${at}-${crypto.randomUUID().slice(0, 8)}`;
+  // SQLite makes the file as open as the process allows, and only the server is always strict about that.
+  const usual = process.umask(0o077);
+  try {
+    db.query("VACUUM INTO ?").run(copy);
+  } catch (e) {
+    rmSync(copy, { force: true });
+    throw e;
+  } finally {
+    process.umask(usual);
+  }
+  return copy;
 }
 
 /**
@@ -104,20 +155,36 @@ function prepare(db: Database, path: string): { from: number; copy: string | nul
  * `settle` comes last. If it fails, the file stays as it was.
  */
 export function upgrade<T>(db: Database, path: string, h: Hints, { tables, settle }: { tables: () => void; settle: () => T }): T {
-  const { from, copy } = prepare(db, path);
-  let settled: T;
+  const before = stepOf(db, path);
+  // SQLite can't do this inside the transaction.
+  const copy = before < STEPS.length && path !== ":memory:" ? save(db, path, before) : null;
+  let done: { from: number; settled: T };
   try {
-    settled = db.transaction(() => {
-      tables();
-      for (const step of STEPS.slice(from)) step(db, h);
-      if (version(db) !== STEPS.length) db.run(`PRAGMA user_version=${STEPS.length}`);
-      return settle();
-    })();
+    // Immediate: from here on nobody else writes. `bun run code` can have upgraded the file since the copy, so look again.
+    done = db
+      .transaction(() => {
+        const from = stepOf(db, path);
+        tables();
+        for (const step of STEPS.slice(from)) step(db, h);
+        if (version(db) !== STEPS.length) db.run(`PRAGMA user_version=${STEPS.length}`);
+        return { from, settled: settle() };
+      })
+      .immediate();
   } catch (e) {
     // Nothing has changed, so the copy is worth nothing. A container that restarts again and again would fill the disk with them.
     if (copy) rmSync(copy, { force: true });
     throw e;
   }
-  if (copy) console.log(`The database is up to date now. The one from before is saved as ${copy}`);
-  return settled;
+  if (!copy) return done.settled;
+  if (done.from !== before) {
+    // Whoever did the upgrade has a copy of their own, and this one may be from after it.
+    rmSync(copy, { force: true });
+    return done.settled;
+  }
+  // The short name is for the first one. One that is there already stays.
+  const short = `${path}.v${before}`;
+  const name = existsSync(short) ? copy : short;
+  if (name !== copy) renameSync(copy, name);
+  console.log(`The database is up to date now. The one from before is saved as ${name}`);
+  return done.settled;
 }
