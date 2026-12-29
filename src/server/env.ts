@@ -22,14 +22,14 @@ export const env = {
   url: origin((e.LINES_URL ?? "").trim().replace(/\/+$/, "")),
   /** Read with until there is a GitHub App. */
   githubToken: e.GITHUB_TOKEN ?? "",
-  /** Repos to leave out. Private ones are always left out unless LINES_PRIVATE_REPOS=1. */
+  /** Repos to leave out. Private ones always are: not everybody in the organization may see them on GitHub. */
   skipRepos: list(e.LINES_SKIP_REPOS),
-  privateRepos: e.LINES_PRIVATE_REPOS === "1",
   pollSeconds: Number(e.LINES_POLL_SECONDS ?? 60),
   webhookSecret: e.LINES_WEBHOOK_SECRET ?? "",
   /**
-   * "access": every request must carry a valid Cloudflare Access token. "code": a browser signs in with a code from the log.
-   * "off": local development only. Left out, it follows from the settings for Access.
+   * "code": people sign in with GitHub, and whoever runs the server can get to the setup with a code from its log. "access":
+   * the same, but every request must also carry a valid Cloudflare Access token. "off": everybody is the first person, for
+   * local development only. Left out, it follows from the settings for Access.
    */
   auth: (e.LINES_AUTH || (access ? "access" : "code")) as "access" | "code" | "off",
   accessTeam: (e.ACCESS_TEAM_DOMAIN ?? "").replace(/^https?:\/\//, "").replace(/\/$/, ""),

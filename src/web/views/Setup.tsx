@@ -1,8 +1,10 @@
-/** From an empty Lines to a working one. Also the door for a browser that signs in with a code. */
+/** The door: where people sign in, and how an empty Lines becomes a working one. */
 import { type FormEvent, type ReactNode, useCallback, useEffect, useState } from "react";
-import type { SetupState } from "../../shared/types";
+import type { AccountInfo, SetupState } from "../../shared/types";
+import { signIn, signOut, useUI } from "../state";
 import { cx } from "../ui/bits";
 import { Icon } from "../ui/icons";
+import { Details } from "./Status";
 
 /** Sends something to the setup and returns what went wrong, if it did. */
 export async function tell<T>(path: string, body: unknown): Promise<{ data?: T; error?: string }> {
@@ -52,6 +54,41 @@ export const Reads = () => (
   </ul>
 );
 
+/** Why GitHub sent somebody back without getting in. The address only names it. */
+const NO: Record<string, string> = {
+  old: "That took too long, or it began in another browser. Try again.",
+  member:
+    "That GitHub account isn’t a member of the organization. Ask one of its owners to add you, or switch to another account on GitHub.",
+  removed: "An admin has removed that account from Lines.",
+  github: "GitHub didn’t say who you are. Try again in a moment.",
+};
+/** Read once. After a reload it would be old news. */
+function whyNot(): string | null {
+  const why = new URLSearchParams(location.search).get("sign-in");
+  if (why === null) return null;
+  history.replaceState(null, "", location.pathname + location.hash);
+  return NO[why] ?? null;
+}
+
+/** The page can't start, and what is there to leave it is on the page. */
+function Leave() {
+  const me = useUI((s) => s.model?.w.me);
+  const [can, setCan] = useState(false);
+  useEffect(() => {
+    fetch("/api/account", { cache: "no-store", redirect: "manual" })
+      .then(async (res) => res.ok && setCan(((await res.json()) as AccountInfo).signOut))
+      .catch(() => {});
+  }, []);
+  if (!can || !me) return null;
+  return (
+    <div className="btns">
+      <button type="button" className="btn" onClick={() => void signOut()}>
+        Sign out {me}
+      </button>
+    </div>
+  );
+}
+
 const STEPS = ["code", "org", "install", "who"] as const;
 
 export function Setup({ error }: { error?: string }) {
@@ -59,7 +96,12 @@ export function Setup({ error }: { error?: string }) {
   const [problem, setProblem] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [text, setText] = useState("");
-  const step = state?.step;
+  const world = useUI((s) => s.model?.w);
+  /** They can't sign in, and have a code from the server. */
+  const [byCode, setByCode] = useState(false);
+  const [no, setNo] = useState<string | null>(null);
+  const step = byCode && state?.step === "sign-in" && !state.opened ? "code" : state?.step;
+  useEffect(() => setNo(whyNot()), []);
 
   const look = useCallback(async () => {
     try {
@@ -89,7 +131,13 @@ export function Setup({ error }: { error?: string }) {
     if (busy) return;
     setBusy(true);
     setProblem(null);
-    const wrong = step === "code" ? (await tell("code", { code: text })).error : await createApp(state?.org ?? text);
+    setNo(null);
+    const wrong =
+      step === "sign-in"
+        ? await signIn()
+        : step === "code"
+          ? (await tell("code", { code: text })).error
+          : await createApp(state?.org ?? text);
     if (wrong) {
       setProblem(wrong);
       setBusy(false);
@@ -101,11 +149,46 @@ export function Setup({ error }: { error?: string }) {
 
   const at = STEPS.indexOf(step as (typeof STEPS)[number]);
   let body: ReactNode = null;
-  if (step === "code")
+  if (step === "sign-in")
+    body = (
+      <form onSubmit={submit}>
+        <h1>Sign in</h1>
+        <p>
+          Lines asks GitHub who you are and if you’re in the organization. It remembers your name there, and gets no access to your account.
+        </p>
+        <button type="submit" className="btn p a-start" disabled={busy}>
+          Sign in with GitHub
+          <Icon n="out" />
+        </button>
+        {!state?.opened && (
+          <details>
+            <summary>Nobody can sign in?</summary>
+            <p>
+              Whoever runs the server can find out why with a code from it.{" "}
+              <button
+                type="button"
+                className="quiet"
+                onClick={() => {
+                  setNo(null);
+                  setByCode(true);
+                }}
+              >
+                Type the code
+              </button>
+            </p>
+          </details>
+        )}
+      </form>
+    );
+  else if (step === "code")
     body = (
       <form onSubmit={submit}>
         <h1>Type the code</h1>
-        <p>Lines wrote it to its log, so that only somebody with access to the server gets in.</p>
+        <p>
+          {byCode
+            ? "It comes from the server, and opens the setup and “Status”. If you sign in after that, you’re an admin."
+            : "Lines wrote it to its log, so that only somebody with access to the server gets in."}
+        </p>
         <label>
           <span>Code</span>
           <input
@@ -124,10 +207,16 @@ export function Setup({ error }: { error?: string }) {
         </button>
         <details>
           <summary>Where is it?</summary>
-          <p>
-            Run <code>docker compose logs lines</code> next to <code>compose.yml</code>. Each code works once. For another one, run{" "}
-            <code>docker compose exec lines bun run code</code>.
-          </p>
+          {byCode ? (
+            <p>
+              Run <code>docker compose exec lines bun run code</code> next to <code>compose.yml</code>. Each code works once.
+            </p>
+          ) : (
+            <p>
+              Run <code>docker compose logs lines</code> next to <code>compose.yml</code>. Each code works once. For another one, run{" "}
+              <code>docker compose exec lines bun run code</code>.
+            </p>
+          )}
         </details>
       </form>
     );
@@ -175,7 +264,7 @@ export function Setup({ error }: { error?: string }) {
               way.
             </>
           ) : (
-            "Lines shows what waits for you, so it has to know your GitHub account. It asks GitHub once and keeps only your name."
+            "Lines shows what waits for you, so it has to know your GitHub account. You get the first account here, and you’re an admin."
           )}
         </p>
         <a className="btn p a-start" href={state?.app?.url}>
@@ -212,11 +301,12 @@ export function Setup({ error }: { error?: string }) {
           <circle cx="88" cy="36" r="13" />
         </svg>
         {body}
-        {problem && (
+        {(problem ?? no) && (
           <p className="note warn" role="alert">
-            {problem}
+            {problem ?? no}
           </p>
         )}
+        {error && <Leave />}
         {at > 0 && (
           <ol className="stops" aria-label={`Step ${at} of ${STEPS.length - 1}`}>
             {STEPS.slice(1).map((s, i) => (
@@ -225,6 +315,16 @@ export function Setup({ error }: { error?: string }) {
           </ol>
         )}
       </main>
+      {step === "done" && error && world?.admin && (
+        <section className="view" aria-label="Status">
+          <Details org={world.org} now={Date.now()} fresh={error} />
+        </section>
+      )}
+      {step === "sign-in" && state?.opened && (
+        <section className="view" aria-label="Status">
+          <Details org={state.org ?? "the organization"} now={Date.now()} fresh="" />
+        </section>
+      )}
     </div>
   );
 }
