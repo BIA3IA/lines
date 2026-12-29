@@ -432,6 +432,9 @@ export function createApp(o: AppOptions) {
     if (b.on && m.title(b.on) === undefined) throw new NotFound(`${b.on} isn't in Lines`);
     if (b.kind === "work" && b.on && m.issue(b.on)?.open === false) throw new Conflict("This issue is closed already");
     const t = b.on ? m.task(b.on) : undefined;
+    if (!m.machine) throw new Conflict("No machine is connected to your account, so there is nothing that an agent could run on");
+    const theirs = b.on && m.issue(b.on) && my.theirs(b.on);
+    if (theirs) throw new Conflict(`${theirs}, and one is enough for an issue`);
     if (t && t.assignee !== my.login) throw new Conflict(t.assignee ? `${t.assignee} has this to-do` : "Take this to-do first");
     if (b.kind === "rabbit-trigger") {
       const p = b.on ? m.pull(b.on) : undefined;

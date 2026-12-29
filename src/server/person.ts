@@ -5,9 +5,9 @@
  */
 import type { Database } from "bun:sqlite";
 import type { Observation } from "../dispatcher/dispatch";
-import { connected, isActive, Model, pushedBy, uniq } from "../shared/logic";
+import { agentsOf, connected, hasAgent, isActive, Model, pushedBy, uniq } from "../shared/logic";
 import { atStart, finder, MACHINE } from "../shared/org";
-import type { Follow, Key, MergeOrder, Note, Question, Run, RunKind, Task, World } from "../shared/types";
+import type { Busy, Follow, Item, Key, MergeOrder, Note, Question, Run, RunKind, Task, World } from "../shared/types";
 import { afterIn } from "./derive";
 import { Docs, field, isOpen, NO_THREAD, newId, now, type Owned, type Shared, THREAD_TARGET, UNSETTLED, UNSURE } from "./docs";
 import { Conflict } from "./errors";
@@ -72,6 +72,8 @@ export class Person {
   private pages = new Set<() => void>();
   /** Counts what only this person sees change. */
   private changes = 0;
+  /** What this person's agents were on after the last change. */
+  private shown: Busy[];
 
   constructor(
     private store: Store,
@@ -84,6 +86,7 @@ export class Person {
   ) {
     this.own = new Docs<Owned>(db, id);
     this.shared = new Docs<Shared>(db, null);
+    this.shown = this.busy();
   }
 
   /* What everybody shares */
@@ -120,25 +123,61 @@ export class Person {
   get tag() {
     return `${this.store.boot}-${this.id}-${this.version}`;
   }
-  private tell() {
+  tell() {
     this.changes++;
     for (const f of this.pages) f();
   }
   private changed() {
     this.tell();
     for (const f of this.listeners) f();
+    const [was, is] = [this.shown, this.busy()];
+    if (JSON.stringify(was) === JSON.stringify(is)) return;
+    this.shown = is;
+    // Others don't even hear that something happened when it's about an item that they don't see.
+    const tasks = this.shared.all<Task>("tasks");
+    const open = this.openKeys(this.store.work(tasks, this.standing()).items, tasks);
+    const seen = (l: Busy[]) => JSON.stringify(l.filter((b) => open.has(b.on)));
+    if (seen(was) !== seen(is)) for (const p of this.others()) p.tell();
   }
+  private others = () => this.store.everybody().filter((p) => p !== this);
   /** Something that everybody shares is different. */
   hear() {
     for (const f of [...this.pages, ...this.listeners]) f();
   }
 
-  /** To-dos and orders are everybody's. Which run wrote them is only for the one whose run it is. */
+  /**
+   * All that others get to know about this person's agents: which item one is on, and since when. An item counts once,
+   * however many there are, and the list is in the order of the items: that of the runs would say which one is new.
+   */
+  busy(): Busy[] {
+    const since = new Map<Key, string>();
+    // Newest first, so the oldest stays.
+    for (const r of this.activeRuns()) if (hasAgent(r)) for (const k of [r.on, r.pr]) if (k) since.set(k, r.created);
+    return [...since].sort(([a], [b]) => (a < b ? -1 : 1)).map(([on, at]) => ({ on, who: this.login, since: at }));
+  }
+  /** Whose agents are on something, in words, or nothing. Unlike the page, this also knows about what is closed. */
+  theirs = (k: Key) =>
+    agentsOf(
+      this.others()
+        .filter((p) => p.busy().some((b) => b.on === k))
+        .map((p) => p.login),
+    );
+  /** What the page has that isn't over. */
+  private openKeys(items: Item[], tasks: Task[]) {
+    const open = new Set(items.filter((i) => (i.type === "issue" ? i.open : i.state === "open")).map((i) => i.key));
+    for (const t of tasks) if (t.state !== "done") open.add(`task:${t.id}`);
+    return open;
+  }
+
+  /**
+   * To-dos and orders are everybody's. Which run wrote them is only for the one whose run it is, and nobody needs to know at
+   * what moment an agent reported that a pull request still fits.
+   */
   private hideRuns(tasks: Task[], orders: MergeOrder[]) {
     const own = this.own.among("runs", [...tasks.flatMap((t) => t.run ?? []), ...orders.flatMap((o) => o.runs)]);
     return {
       tasks: tasks.map((t) => (t.run && !own.has(t.run) ? { ...t, run: null } : t)),
-      orders: orders.map((o) => ({ ...o, runs: o.runs.filter((r) => own.has(r)) })),
+      orders: orders.map((o) => ({ ...o, ...(o.checked ? { checked: "yes" } : {}), runs: o.runs.filter((r) => own.has(r)) })),
     };
   }
   private asTask = (t: Task) => this.hideRuns([t], []).tasks[0] as Task;
@@ -156,8 +195,7 @@ export class Person {
       after: t.after ?? afterIn(this.org, t, shown),
     }));
     const questions = this.own.all<Question>("questions", 200);
-    const open = new Set(items.filter((i) => (i.type === "issue" ? i.open : i.state === "open")).map((i) => i.key));
-    for (const t of tasks) if (t.state !== "done") open.add(`task:${t.id}`);
+    const open = this.openKeys(items, tasks);
     const unanswered = new Set(questions.filter((q) => !q.answer).map((q) => q.run));
     const about = JSON.stringify([...open]);
     const among = (name: string, n: number) => `${field(name)} IN (SELECT value FROM json_each(?${n}))`;
@@ -185,6 +223,7 @@ export class Person {
         old: v < DISPATCHER,
         behind: v < DISPATCHER_TIDY,
         reviewEvidence: v >= DISPATCHER_REVIEW_EVIDENCE,
+        none: !this.machine?.at,
       },
       awaySince: this.away.since ?? new Date(Date.now() - 864e5).toISOString(),
       plans,
@@ -196,6 +235,10 @@ export class Person {
       orders: saved.orders.filter((o) => open.has(o.first) || open.has(o.next)),
       // What is still open needs its history: who gave an issue back, and who was asked for a review already.
       runs,
+      // Only what is on the page: what an agent is on can also be in a repo that Lines leaves out.
+      busy: this.others()
+        .flatMap((p) => p.busy())
+        .filter((b) => open.has(b.on)),
       questions,
       notes: this.own.all("notes", 300, `${among("on", 2)} OR ${among("run", 3)}`, about, JSON.stringify(needed.map((r) => r.id))),
       mine: Object.fromEntries(
@@ -367,17 +410,17 @@ export class Person {
     this.store.changed();
     return this.asOrders(saved);
   }
-  /** The user goes their own way, or follows it again. */
+  /** Somebody doesn't want to follow it, or does again. Both are for everybody. */
   ignoreOrder(i: string, ignored: boolean): MergeOrder {
     const old = this.shared.one<MergeOrder>("orders", i);
     if (!ignored && this.model().leads(old.next, old.first))
       throw new Conflict(`${old.next} is meant to go before ${old.first} now, so both can’t count. Ignore that order first.`);
-    const o = { ...old, ignored, updated: now() };
+    const o = { ...old, ignored: ignored ? (old.ignored ?? this.login) : undefined, updated: now() };
     this.shared.put("orders", o);
     this.store.changed();
     return this.asOrders([o])[0] as MergeOrder;
   }
-  /** An agent takes orders back. What the user said about them stays. */
+  /** An agent takes orders back. What people said about them stays. */
   dropOrders(ids: string[]) {
     this.db.transaction(() => {
       for (const i of ids) {
@@ -406,6 +449,7 @@ export class Person {
     // Two agents that push to the same branch, or review the same commits, would only get in each other's way.
     const same = (x: Run) => !!r.follow && !!r.pr && x.pr === r.pr && x.follow?.as === r.follow.as;
     if (this.activeRuns().some((x) => twin(x) || same(x))) throw new Conflict("An agent is already on this");
+    if (this.sentByOthers(r)) throw new Conflict(`${r.kind === "ask-review" ? r.brief : "CodeRabbit"} is being asked already`);
     const run: Run = {
       id: newId("r"),
       state: "queued",
@@ -427,6 +471,17 @@ export class Person {
     this.changed();
     return run;
   }
+  /**
+   * The same single step on GitHub is on its way from somebody else. One is enough: nobody needs two requests for the same
+   * review, and CodeRabbit would start twice. One that may have gone out counts too, as long as Lines looks for it on GitHub.
+   */
+  sentByOthers = (r: Pick<Run, "kind" | "on" | "brief">) =>
+    !hasAgent(r) &&
+    this.others().some((p) =>
+      [...p.activeRuns(), ...p.uncertainCommands()].some(
+        (x) => x.kind === r.kind && x.on === r.on && (r.kind !== "ask-review" || x.brief === r.brief),
+      ),
+    );
   updateRun(i: string, p: Partial<Run>): Run {
     const was = this.getRun(i);
     // The looks for its thread are over, and so is what they waited for.
